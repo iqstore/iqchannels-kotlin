@@ -37,7 +37,7 @@ internal object IQChannelsConfigRepository {
 			IQChannels.channels = config.channels
 
 			if (job == null || job?.isActive == false) {
-				val excHandler = CoroutineExceptionHandler { coroutineContext, throwable ->
+				val excHandler = CoroutineExceptionHandler { _, throwable ->
 					IQLog.e("applyConfig", "Apply conf error", throwable)
 				}
 
@@ -51,7 +51,9 @@ internal object IQChannelsConfigRepository {
 								config.channels,
 								channel,
 								disableSSLValidation = config.disableSSLValidation,
-								uiOptions = config.uiOptions
+								disableScreenshots = config.disableScreenshots,
+								uiOptions = config.uiOptions,
+								source = config.source
 							)
 						)
 						val clientAuth = IQChannels.login2(credentials)
@@ -79,14 +81,20 @@ internal object IQChannelsConfigRepository {
 								}
 
 								if (multiChatsInfo.EnableForPersonalManagers) {
-									channels.add(
-										Channel(
-											id = channel,
-											name = multiChatsInfo.ChannelName,
-											chatType = ChatType.PERSONAL_MANAGER,
-											iconColor = multiChatsInfo.ChannelIconColor
+									val pmChatKnown = multiChatsInfo.PersonalManagerChatExists ?: true
+									val hasPersonalManager =
+										(clientAuth.Client?.PersonalManagerId ?: 0) > 0 ||
+											(clientAuth.Client?.PersonalManagerGroupId ?: 0) > 0
+									if (pmChatKnown || hasPersonalManager) {
+										channels.add(
+											Channel(
+												id = channel,
+												name = multiChatsInfo.ChannelName,
+												chatType = ChatType.PERSONAL_MANAGER,
+												iconColor = multiChatsInfo.ChannelIconColor
+											)
 										)
-									)
+									}
 								}
 							}
 						}
@@ -104,7 +112,9 @@ internal object IQChannelsConfigRepository {
 								config.channels,
 								defaultChannel.id,
 								disableSSLValidation = config.disableSSLValidation,
-								uiOptions = config.uiOptions
+								disableScreenshots = config.disableScreenshots,
+								uiOptions = config.uiOptions,
+								source = config.source
 							)
 						)
 						IQChannels.chatType = defaultChannel.chatType

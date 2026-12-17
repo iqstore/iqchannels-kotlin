@@ -4,15 +4,18 @@
  */
 package ru.iqchannels.sdk.ui
 
-import android.text.Html
+import android.os.Handler
+import android.os.Looper
 import android.text.Spanned
 import android.text.TextUtils
+import androidx.core.text.HtmlCompat
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.recyclerview.widget.RecyclerView
 import io.noties.markwon.Markwon
 import java.util.*
+import ru.iqchannels.sdk.IQLog
 import ru.iqchannels.sdk.R
 import ru.iqchannels.sdk.app.IQChannels
 import ru.iqchannels.sdk.databinding.ItemMyMessageBinding
@@ -22,6 +25,7 @@ import ru.iqchannels.sdk.http.HttpCallback
 import ru.iqchannels.sdk.localization.IQChannelsLanguage
 import ru.iqchannels.sdk.schema.Action
 import ru.iqchannels.sdk.schema.ChatMessage
+import ru.iqchannels.sdk.schema.ProductOfferState
 import ru.iqchannels.sdk.schema.RatingPollClientAnswerInput
 import ru.iqchannels.sdk.schema.RatingState
 import ru.iqchannels.sdk.schema.SingleChoice
@@ -49,6 +53,14 @@ internal class ChatMessagesAdapter(
 
 	private val messages: MutableList<ChatMessage> = ArrayList()
 	private var agentTyping = false
+
+	internal fun messageAt(position: Int): ChatMessage? {
+		return messages.getOrNull(position)
+	}
+
+	internal fun findMessageById(messageId: Long): ChatMessage? {
+		return messages.firstOrNull { it.Id == messageId }
+	}
 
 	fun clear() {
 		messages.clear()
@@ -258,13 +270,12 @@ internal class ChatMessagesAdapter(
 		}
 		val curMessage = messages[position]
 		val prevMessage = messages[position - 1]
-		if (curMessage.Date == null || prevMessage.Date == null) {
-			return true
-		}
+		val curDate = curMessage.Date ?: return true
+		val prevDate = prevMessage.Date ?: return true
 		val cur = Calendar.getInstance()
 		val prev = Calendar.getInstance()
-		cur.time = curMessage.Date
-		prev.time = prevMessage.Date
+		cur.time = curDate
+		prev.time = prevDate
 		return (cur[Calendar.YEAR] != prev[Calendar.YEAR]
 				) || (cur[Calendar.MONTH] != prev[Calendar.MONTH]
 				) || (cur[Calendar.DAY_OF_MONTH] != prev[Calendar.DAY_OF_MONTH])
@@ -327,21 +338,31 @@ internal class ChatMessagesAdapter(
 
 		val html = ("<a href=\"" + TextUtils.htmlEncode(file.Url) + "\">"
 				+ TextUtils.htmlEncode(file.Name) + "</a>")
-		return Html.fromHtml(html)
+		return HtmlCompat.fromHtml(html, HtmlCompat.FROM_HTML_MODE_LEGACY)
+	}
+
+	internal fun messageForPosition(position: Int): ChatMessage? {
+		if (position == RecyclerView.NO_POSITION) {
+			return null
+		}
+		if (position < 0 || position >= messages.size) {
+			return null
+		}
+		return messages[position]
 	}
 
 	fun onUploadCancelClicked(position: Int) {
-		val message = messages[position]
+		val message = messageForPosition(position) ?: return
 		iqchannels.cancelUpload(message)
 	}
 
 	fun onUploadRetryClicked(position: Int) {
-		val message = messages[position]
+		val message = messageForPosition(position) ?: return
 		iqchannels.sendFile(message, 0, false)
 	}
 
 	fun onRateDown(position: Int, value: Int) {
-		val message = messages[position]
+		val message = messageForPosition(position) ?: return
 		val rating = message.Rating ?: return
 		if (rating.Sent) {
 			return
@@ -352,7 +373,7 @@ internal class ChatMessagesAdapter(
 	}
 
 	fun onRateClicked(position: Int, value: Int) {
-		val message = messages[position]
+		val message = messageForPosition(position) ?: return
 		val rating = message.Rating ?: return
 		if (rating.Sent) {
 			return
@@ -366,7 +387,7 @@ internal class ChatMessagesAdapter(
 	}
 
 	fun onRatePollClicked(position: Int, value: Int) {
-		val message = messages[position]
+		val message = messageForPosition(position) ?: return
 		val rating = message.Rating ?: return
 		if (rating.Sent) {
 			return
@@ -375,6 +396,44 @@ internal class ChatMessagesAdapter(
 		rating.Sent = true
 		rating.Value = value
 		notifyItemChanged(position)
+	}
+
+	private val mainHandler = Handler(Looper.getMainLooper())
+
+	fun onProductClicked(position: Int, isAccept: Boolean) {
+		val message = messageForPosition(position) ?: return
+		val product = message.Product ?: return
+		if (message.ProductOfferState != ProductOfferState.PENDING) {
+			return
+		}
+
+		iqchannels.acceptOrDeclineProduct(
+			message.Id,
+			product.Id,
+			isAccept,
+			object : HttpCallback<Void> {
+				override fun onResult(result: Void?) {
+					mainHandler.post {
+						message.ProductOfferState =
+							if (isAccept) ProductOfferState.ACCEPTED else ProductOfferState.DECLINED
+						val index = getItemPosition(message)
+						if (index != -1) {
+							notifyItemChanged(index)
+						}
+					}
+				}
+
+				override fun onException(exception: Exception) {
+					IQLog.e(
+						"iqchannels",
+						String.format(
+							"Failed to send product offer response, messageId=%d, error=%s",
+							message.Id, exception
+						)
+					)
+				}
+			}
+		)
 	}
 
 	fun onRatingPollAnswersSend(
@@ -413,7 +472,7 @@ internal class ChatMessagesAdapter(
 
 	fun onImageClicked(position: Int) {
 		val message = messages[position]
-		val file = message.File ?: return
+		message.File ?: return
 		itemClickListener.onImageClick(message)
 	}
 

@@ -16,11 +16,11 @@ object Utils {
 		return computeImageSize(imageWidth, imageHeight, rootViewDimens, isMy)
 	}
 
-	private fun computeImageSize(imageWidth: Int, imageHeight: Int, rootViewDimens: Pair<Int, Int>, isMy: Boolean): IntArray {
+	fun computeImageSize(imageWidth: Int, imageHeight: Int, rootViewDimens: Pair<Int, Int>, isMy: Boolean): IntArray {
 		if (imageWidth == 0 || imageHeight == 0) {
 			return intArrayOf(0, 0)
 		}
-		var width = 300
+		var width: Int
 		val screenWidth = Resources.getSystem().displayMetrics.widthPixels
 
 		if (isMy) {

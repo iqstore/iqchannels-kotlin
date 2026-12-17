@@ -48,11 +48,11 @@ allprojects {
 }
 ```
 
-5. Добавьте зависимосить `implementation 'ru.iqstore:iqchannels-sdk-2:2.4.8'` в `build.gradle` модуля приложения.
+5. Добавьте зависимосить `implementation 'ru.iqstore:iqchannels-sdk-2:2.5.3'` в `build.gradle` модуля приложения.
 ```build.gradle
 dependencies {
     implementation fileTree(dir: 'libs', include: ['*.jar'])   
-    implementation 'ru.iqstore:iqchannels-sdk-2:2.4.8'
+    implementation 'ru.iqstore:iqchannels-sdk-2:2.5.3'
     // etc...
 }
 ```
@@ -410,6 +410,19 @@ ChatFragment принимает предзаполненная сообщени�
     IQChannels.configure(
         this, 
         IQChannelsConfig(address, channels, chatToOpen, logging, UIOptions(true)),
+    )
+```
+
+# Расположение панели "Оператор печатает..."
+Для изменения расположения панели, нужно указать параметр showBottomTypingBar в UIOptions при создании экземпляра класса (По умолчанию отображается в шапке чата):
+```kotlin
+    var showBottomTypingBar = true // Панель отображается над текстовым полем набора сообщения
+    showBottomTypingBar = false // Надпись "Оператор печатает..." в шапке чата и заменяет подзаголовок
+
+    // Example
+    IQChannels.configure(
+        this, 
+        IQChannelsConfig(address, channels, chatToOpen, logging, UIOptions(disableIMGConfirmationModal = true, showBottomTypingBar = showBottomTypingBar)),
     )
 ```
 
@@ -1618,3 +1631,48 @@ ChatFragment принимает предзаполненная сообщени�
   "today": "Сегодня"
 }
 ```
+
+# Выпуск dev- и prod-сборок
+
+SDK собирается и публикуется в Nexus (`sdk_android`, артефакт
+`ru.iqstore:iqchannels-sdk-2`) автоматически через CI. Версия артефакта
+берётся из CI и руками в коде не задаётся. Отдельно есть рантайм-версия
+`SDK_VERSION` в `iqchannels-sdk/src/main/java/ru/iqchannels/sdk/app/IQChannels.kt`
+— её значение компилируется в SDK и уходит на сервер (`app_version`).
+
+## Dev-сборка (по коммиту)
+
+Триггер — пуш в **любую** ветку. Делать руками ничего не нужно: CI соберёт
+AAR и опубликует его в Nexus с версией вида `<ветка>-dev.<короткий-sha>`,
+а также пришлёт уведомление в Telegram.
+
+## Prod-сборка (релиз по тегу)
+
+1. Поднимите рантайм-версию в `IQChannels.kt`:
+
+   ```kotlin
+   const val SDK_VERSION = "2.5.3"
+   ```
+
+2. Закоммитьте и влейте изменение в `master`.
+
+3. Создайте в GitLab тег с **тем же** номером (`2.5.3`) — через UI
+   (Repository → Tags → New tag) или из консоли:
+
+   ```bash
+   git tag 2.5.3
+   git push origin 2.5.3
+   ```
+
+   Именно создание тега запускает prod-пайплайн. Версия опубликованного
+   артефакта берётся из имени тега.
+
+4. CI соберёт AAR, опубликует его в Nexus как релиз `2.5.3` и пришлёт
+   уведомление в Telegram.
+
+> Версию тега и `SDK_VERSION` нужно держать одинаковыми: номер тега
+> определяет версию артефакта в Nexus, а `SDK_VERSION` — версию, которую
+> SDK сообщает серверу.
+
+Опубликованные артефакты появляются в Nexus по пути
+`sdk_android/ru/iqstore/iqchannels-sdk-2/<версия>/`.

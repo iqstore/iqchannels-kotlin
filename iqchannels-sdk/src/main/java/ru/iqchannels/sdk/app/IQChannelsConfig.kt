@@ -8,7 +8,9 @@ class IQChannelsConfig @JvmOverloads constructor(
 	val chatToOpen: String?,
 	logging: Boolean = true,
 	val disableSSLValidation: Boolean = false,
+	val disableScreenshots: Boolean = false,
 	val uiOptions: UIOptions = UIOptions(),
+	val source: String? = null,
 ) {
 
 	init {

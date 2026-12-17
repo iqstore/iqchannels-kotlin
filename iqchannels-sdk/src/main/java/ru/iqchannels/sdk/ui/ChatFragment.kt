@@ -4,7 +4,6 @@
  */
 package ru.iqchannels.sdk.ui
 
-import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
@@ -15,19 +14,25 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
+import android.graphics.Rect
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.TextUtils
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Parcelable
+
+import android.util.TypedValue
 import android.provider.MediaStore
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -36,12 +41,14 @@ import android.widget.CheckBox
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
+import android.widget.PopupWindow
 import android.widget.ProgressBar
 import android.widget.RelativeLayout
+import android.widget.Space
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
@@ -50,12 +57,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.os.BundleCompat
 import androidx.core.os.bundleOf
 import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.setFragmentResult
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.DefaultItemAnimator
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -65,6 +76,8 @@ import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.bumptech.glide.Glide
 import com.bumptech.glide.load.model.GlideUrl
 import com.bumptech.glide.load.model.LazyHeaders
+import com.google.android.material.imageview.ShapeableImageView
+import com.google.android.material.shape.ShapeAppearanceModel
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import io.noties.markwon.Markwon
@@ -77,6 +90,9 @@ import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.TimeoutException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import ru.iqchannels.sdk.IQLog
 import ru.iqchannels.sdk.R
@@ -92,6 +108,7 @@ import ru.iqchannels.sdk.app.IQChannels.getBlocker
 import ru.iqchannels.sdk.app.IQChannels.isAnonim
 import ru.iqchannels.sdk.app.IQChannels.isInfoChat
 import ru.iqchannels.sdk.app.IQChannelsConfig
+import ru.iqchannels.sdk.app.SecureScreenController
 import ru.iqchannels.sdk.app.UIOptions
 import ru.iqchannels.sdk.app.IQChannelsConfigRepository
 import ru.iqchannels.sdk.app.IQChannelsListener
@@ -205,6 +222,9 @@ class ChatFragment : Fragment() {
 	private var progress: ProgressBar? = null
 	private var refresh: SwipeRefreshLayout? = null
 	private var adapter: ChatMessagesAdapter? = null
+	private val offerLifecycle = ru.iqchannels.sdk.analytics.TrackerLifecycle()
+	private var offerWatcher: ru.iqchannels.sdk.analytics.OfferVisibilityWatcher? = null
+	private var offerTicker: kotlinx.coroutines.Job? = null
 	private var recycler: RecyclerView? = null
 	private var btnScrollToBottom: FrameLayout? = null
 	private var btnScrollToBottomBackground: ImageView? = null
@@ -214,18 +234,21 @@ class ChatFragment : Fragment() {
 	private var sendText: EditText? = null
 	private var attachButton: ImageButton? = null
 	private var sendButton: ImageButton? = null
+	private var sendLayout: View? = null
+	private var tvNoPersonalManager: TextView? = null
+	private var currentChatId: Long? = null
 	private var clReply: ReplyMessageView? = null
 	private var clFile: FileMessageView? = null
+	private var selectedFilesWrap: LinearLayout? = null
+	private var selectedFilesContainer: LinearLayout? = null
+	private var selectedFilesClose: ImageButton? = null
+	private val selectedFiles: MutableList<File> = mutableListOf()
+	private val pendingSendFiles: MutableList<File> = mutableListOf()
 
 	// Camera and gallery
 	private var cameraTempFile: File? = null
 	private var selectedFile: File? = null
 	private var replyingMessage: ChatMessage? = null
-
-	private val requestAllPermissions =
-		registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissions ->
-			showAttachChooser(false)
-		}
 
 	private val requestPickImageFromFiles =
 		registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -277,9 +300,6 @@ class ChatFragment : Fragment() {
 							val action = intent.action
 							isCamera = MediaStore.ACTION_IMAGE_CAPTURE == action
 						}
-						if (!isCamera) {
-							isCamera = uri == null
-						}
 						if (isCamera) {
 							onCameraResult(it.resultCode)
 						} else {
@@ -309,6 +329,7 @@ class ChatFragment : Fragment() {
 
 	private var lmState: Parcelable? = null
 
+	@Suppress("UNCHECKED_CAST", "DEPRECATION")
 	private val handledEvents: List<Class<IQChatEvent>>?
 		get() {
 			return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -356,13 +377,9 @@ class ChatFragment : Fragment() {
 			}
 		}
 
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-			arguments?.getParcelable(ARG_PREFILLED_MSG, PreFilledMessages::class.java)?.let {
-				viewModel.applyPrefilledMessages(it)
-			}
-		} else {
-			(arguments?.getParcelable(ARG_PREFILLED_MSG) as? PreFilledMessages)?.let {
-				viewModel.applyPrefilledMessages(it)
+		arguments?.let {
+			BundleCompat.getParcelable(it, ARG_PREFILLED_MSG, PreFilledMessages::class.java)?.let { prefilled ->
+				viewModel.applyPrefilledMessages(prefilled)
 			}
 		}
 
@@ -417,6 +434,28 @@ class ChatFragment : Fragment() {
 		}
 		clFile = view.findViewById<FileMessageView?>(R.id.file).apply {
 			applyFileStyles()
+		}
+		selectedFilesWrap = view.findViewById<LinearLayout?>(R.id.selectedFilesWrap)?.apply {
+			setBackgroundColor(
+				IQStyles.iqChannelsStyles?.answer?.backgroundTextUpMessage?.getColorInt(requireContext())
+					?: ContextCompat.getColor(requireContext(), R.color.white)
+			)
+		}
+		selectedFilesContainer = view.findViewById(R.id.selectedFilesContent)
+		selectedFilesClose = view.findViewById<ImageButton?>(R.id.selectedFilesClose)?.apply {
+			setOnClickListener { hideSelectedFile() }
+
+			IQStyles.iqChannelsStyles?.answer?.iconCancel?.let {
+				val glideUrl = GlideUrl(
+					it,
+					LazyHeaders.Builder()
+						.addHeader("Cookie", "client-session=${IQChannels.getCurrentToken()}")
+						.build()
+				)
+				Glide.with(context)
+					.load(glideUrl)
+					.into(this)
+			}
 		}
 
 		// Chat.
@@ -526,9 +565,7 @@ class ChatFragment : Fragment() {
 
 			override fun onSwiped(position: Int) {
 				val chatMessage = adapter?.getItem(position) ?: return
-				replyingMessage = chatMessage
-				clReply?.showReplyingMessage(chatMessage)
-				clReply?.post { maybeScrollToBottomOnNewMessage() }
+				startReplying(chatMessage)
 			}
 		})
 
@@ -538,6 +575,11 @@ class ChatFragment : Fragment() {
 		clFile?.setCloseBtnClickListener { hideSelectedFile() }
 
 		// Send.
+		sendLayout = view.findViewById(R.id.send)
+		tvNoPersonalManager = view.findViewById<TextView?>(R.id.tv_no_personal_manager)?.apply {
+			text = IQChannelsLanguage.iqChannelsLanguage.noPersonalManagerText
+			applyIQStyles(IQStyles.iqChannelsStyles?.chat?.systemText)
+		}
 		sendText = view.findViewById<EditText?>(R.id.sendText)?.apply {
 			applyIQStyles(IQStyles.iqChannelsStyles?.toolsToMessage?.textInput)
 
@@ -560,7 +602,7 @@ class ChatFragment : Fragment() {
 					}
 				}
 		}
-		sendText?.setOnEditorActionListener { v, actionId, event ->
+		sendText?.setOnEditorActionListener { _, actionId, _ ->
 			var handled = false
 			if (actionId == EditorInfo.IME_ACTION_SEND) {
 				sendMessage()
@@ -791,12 +833,10 @@ class ChatFragment : Fragment() {
 	override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
 		super.onViewCreated(view, savedInstanceState)
 
+		refreshOfferTracking()
+
 		savedInstanceState?.let {
-			lmState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-				it.getParcelable(PARAM_LM_STATE, Parcelable::class.java)
-			} else {
-				it.getParcelable(PARAM_LM_STATE)
-			}
+			lmState = BundleCompat.getParcelable(it, PARAM_LM_STATE, Parcelable::class.java)
 		}
 
 		recycler?.addOnScrollListener(object : OnScrollListener() {
@@ -824,6 +864,8 @@ class ChatFragment : Fragment() {
 	}
 
 	override fun onDestroyView() {
+		offerLifecycle.tracker?.flush(ru.iqchannels.sdk.analytics.AnalyticsSkipReason.LEFT_CHANNEL)
+		teardownOfferTracking()
 		tnwMsgCopied?.destroy()
 		super.onDestroyView()
 	}
@@ -839,14 +881,23 @@ class ChatFragment : Fragment() {
 		authLayout?.visibility =
 			if (IQChannels.auth == null && IQChannels.authRequest != null && token != null) View.VISIBLE else View.GONE
 
-		if((IQChannels.auth?.Client?.PersonalManagerId == 0L && IQChannels.auth?.Client?.PersonalManagerGroupId == 0L) && chatType == ChatType.PERSONAL_MANAGER){
-			view?.findViewById<TextView?>(R.id.tv_title)?.apply {
-				text = IQChannelsLanguage.iqChannelsLanguage.titleErrorPm
-				applyIQStyles(IQStyles.iqChannelsStyles?.error?.titleError)
-			}
+		if (chatType == ChatType.PERSONAL_MANAGER) {
+			val hasPersonalManager = IQChannels.pmHasPersonalManager
+				?: IQChannels.auth?.Client?.let {
+					it.PersonalManagerId > 0L || it.PersonalManagerGroupId > 0L
+				}
+			if (hasPersonalManager == false && IQChannels.pmChatExists != true) {
+				view?.findViewById<TextView?>(R.id.tv_title)?.apply {
+					text = IQChannelsLanguage.iqChannelsLanguage.titleErrorPm
+					applyIQStyles(IQStyles.iqChannelsStyles?.error?.titleError)
+				}
 
-			showUnavailableView(IQChannelsLanguage.iqChannelsLanguage.textErrorPm)
-			return
+				showUnavailableView(IQChannelsLanguage.iqChannelsLanguage.textErrorPm)
+				return
+			}
+			setPmInputBlocked(IQChannels.isPmInputBlocked())
+		} else {
+			setPmInputBlocked(false)
 		}
 
 		if((chatType == ChatType.INFO || isInfoChat) && (IQChannels.infoChatSettings?.IsVisibleBlocker ?: false || isAnonim)){
@@ -971,6 +1022,11 @@ class ChatFragment : Fragment() {
 
 	override fun onStart() {
 		super.onStart()
+		offerWatcher?.resetGate()
+
+		IQChannels.setChatActive(true)
+
+		SecureScreenController.acquire(activity?.window)
 
 		iqchannelsListenerCancellable = IQChannels.addListener(object : IQChannelsListener {
 			override fun authenticating() {
@@ -980,35 +1036,14 @@ class ChatFragment : Fragment() {
 
 			override fun authComplete(auth: ClientAuth) {
 				signupError?.text = ""
+				refreshOfferTracking()
 				loadMessages()
 				updateViews()
 			}
 
 			override fun authFailed(e: Exception, attempt: Int) {
 				signupError?.text = String.format("Ошибка: %s", e.localizedMessage)
-
-//				if (attempt >= 5) {
-//					showUnavailableView(IQChannelsLanguage.iqChannelsLanguage?.TextError ?: "Мы уже все исправляем. Обновите\nстраницу или попробуйте позже")
-//				}
-//
-//				val message = when (e) {
-//					is UnknownHostException -> {
-//						IQChannelsLanguage.iqChannelsLanguage?.TextError ?: "Мы уже все исправляем. Обновите\nстраницу или попробуйте позже"
-//					}
-//
-//					is SocketTimeoutException, is TimeoutException -> {
-//						getString(R.string.timeout_message)
-//					}
-//
-//					is HttpException -> {
-//						getString(R.string.chat_unavailable_description)
-//					}
-//
-//					else -> return
-//				}
 				showUnavailableView(IQChannelsLanguage.iqChannelsLanguage.textError)
-
-//				showUnavailableView(message)
 			}
 		})
 
@@ -1018,8 +1053,24 @@ class ChatFragment : Fragment() {
 		updateViews()
 	}
 
+	override fun onPause() {
+		val leavingScreen = isRemoving || isDetached || activity?.isFinishing == true
+		if (!leavingScreen) {
+			offerLifecycle.tracker?.flush(ru.iqchannels.sdk.analytics.AnalyticsSkipReason.APP_BACKGROUND)
+		}
+		super.onPause()
+	}
+
 	override fun onStop() {
-		super.onStop()
+		val leavingScreen = isRemoving || isDetached || activity?.isFinishing == true
+		val reason = if (leavingScreen) {
+			ru.iqchannels.sdk.analytics.AnalyticsSkipReason.LEFT_CHANNEL
+		} else {
+			ru.iqchannels.sdk.analytics.AnalyticsSkipReason.APP_BACKGROUND
+		}
+		offerLifecycle.tracker?.flush(reason)
+
+		SecureScreenController.release(activity?.window)
 
 		if (iqchannelsListenerCancellable != null) {
 			iqchannelsListenerCancellable?.cancel()
@@ -1028,8 +1079,16 @@ class ChatFragment : Fragment() {
 
 		lmState = (recycler?.layoutManager as? LinearLayoutManager)?.onSaveInstanceState()
 
+		IQChannels.setChatActive(false)
+
 		clearMessages()
 		clearMoreMessages()
+		super.onStop()
+	}
+
+	override fun onHiddenChanged(hidden: Boolean) {
+		super.onHiddenChanged(hidden)
+		IQChannels.setChatActive(!hidden)
 	}
 
 	override fun onSaveInstanceState(outState: Bundle) {
@@ -1080,10 +1139,20 @@ class ChatFragment : Fragment() {
 	}
 
 	// Messages
+	private fun sendNextPendingFile() {
+		if (pendingSendFiles.isEmpty()) {
+			return
+		}
+
+		val next = pendingSendFiles.removeAt(0)
+		IQChannels.sendFile(next, "", null)
+	}
+
 	private fun clearMessages() {
 		messagesRequest?.cancel()
 		messagesLoaded = false
 		messagesRequest = null
+		pendingSendFiles.clear()
 		adapter?.clear()
 		progress?.visibility = View.GONE
 		refresh?.isRefreshing = false
@@ -1123,7 +1192,6 @@ class ChatFragment : Fragment() {
 					activity?.runOnUiThread {
 						updateViews()
 					}
-//					updateViews()
 				}
 				this@ChatFragment.messagesLoaded(messages)
 			}
@@ -1178,6 +1246,10 @@ class ChatFragment : Fragment() {
 			override fun ratingRenderQuestion() {
 				this@ChatFragment.maybeScrollToBottomOnNewMessage()
 			}
+
+			override fun pmChatBlockedChanged(blocked: Boolean, chatId: Long?) {
+				this@ChatFragment.pmChatBlockedChanged(blocked, chatId)
+			}
 		})
 	}
 
@@ -1197,6 +1269,7 @@ class ChatFragment : Fragment() {
 			return
 		}
 
+		currentChatId = messages.firstOrNull { !it.NewMsgHeader }?.ChatId
 		messagesLoaded = true
 		if (messages.isNotEmpty()) {
 			val lastMsg = messages[messages.size - 1]
@@ -1275,6 +1348,7 @@ class ChatFragment : Fragment() {
 
 		adapter?.updated(message)
 		maybeScrollToBottomOnNewMessage()
+		sendNextPendingFile()
 
 		IQLog.d("abctag", "messageUploaded")
 		viewModel.sendNextFile(requireActivity())
@@ -1341,6 +1415,10 @@ class ChatFragment : Fragment() {
 	private fun messageUpdated(message: ChatMessage) {
 		if (messagesRequest == null) {
 			return
+		}
+
+		if (message.Error) {
+			pendingSendFiles.clear()
 		}
 
 		checkDisableFreeText(message)
@@ -1441,21 +1519,6 @@ class ChatFragment : Fragment() {
 
 	// Attach
 	private fun showAttachChooser() {
-		if (ContextCompat.checkSelfPermission(
-				requireContext(),
-				Manifest.permission.READ_EXTERNAL_STORAGE
-			) == PackageManager.PERMISSION_DENIED
-		) {
-			requestAllPermissions.launch(
-				arrayOf(
-					Manifest.permission.READ_EXTERNAL_STORAGE,
-					Manifest.permission.WRITE_EXTERNAL_STORAGE
-				)
-			)
-
-			return
-		}
-
 		showAttachChooser(false)
 	}
 
@@ -1466,10 +1529,18 @@ class ChatFragment : Fragment() {
 			val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
 			try {
 				if (intent.resolveActivity(requireActivity().packageManager) != null) {
-					val tmpDir: File? = Environment.getExternalStorageDirectory()
+					val tmpDir = File(requireContext().cacheDir, "files")
+					if (!tmpDir.exists()) {
+						tmpDir.mkdirs()
+					}
 					val tmp = File.createTempFile("image", ".jpg", tmpDir)
 					tmp.deleteOnExit()
-					intent.putExtra(MediaStore.EXTRA_OUTPUT, Uri.fromFile(tmp))
+					val outputUri = FileProvider.getUriForFile(
+						requireContext(),
+						String.format("%s.iqchannels.fileprovider", requireContext().packageName),
+						tmp
+					)
+					intent.putExtra(MediaStore.EXTRA_OUTPUT, outputUri)
 					intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 					intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
 					cameraTempFile = tmp
@@ -1514,21 +1585,167 @@ class ChatFragment : Fragment() {
 		}
 	}
 
-	private fun onGalleryMutipleFilesResult(uri: Uri) {
-		selectedFile = viewModel.prepareFile(uri, requireActivity())
+	private fun sendMultipleFiles(fileUris: List<Uri>) {
+		lifecycleScope.launch {
+			val prepared = fileUris.take(10).mapNotNull { uri ->
+				viewModel.prepareFile(uri, requireActivity())?.let { uri to it }
+			}
 
-		lifecycleScope.launch(Dispatchers.Main) {
-			clFile?.showSelectedFile(selectedFile)
-			sendButton?.isVisible = true
+			if (prepared.isEmpty()) {
+				return@launch
+			}
+
+			selectedFiles.clear()
+			selectedFiles.addAll(prepared.map { it.second })
+			selectedFile = selectedFiles.first()
+
+			withContext(Dispatchers.Main) {
+				renderSelectedFiles(prepared)
+				sendButton?.isVisible = true
+			}
 		}
 	}
 
-	private fun sendMultipleFiles(fileUris: List<Uri>) {
-		lifecycleScope.launch {
-			viewModel.addMultipleFilesQueue(fileUris.take(10))
-			val uri = viewModel.getNextFileFromQueue()
+	private fun renderSelectedFiles(files: List<Pair<Uri, File>>) {
+		val container = selectedFilesContainer ?: return
+		container.removeAllViews()
+		selectedFilesWrap?.visibility = View.VISIBLE
+		clFile?.visibility = View.GONE
 
-			uri?.let { onGalleryMutipleFilesResult(it) }
+		val density = resources.displayMetrics.density
+
+		val images = files.filter { (uri, _) ->
+			context?.contentResolver?.getType(uri)?.startsWith("image/") == true
+		}
+		val docs = files.filter { (uri, _) ->
+			context?.contentResolver?.getType(uri)?.startsWith("image/") != true
+		}
+
+		if (images.isNotEmpty()) {
+			val scroll = HorizontalScrollView(requireContext()).apply {
+				layoutParams = LinearLayout.LayoutParams(
+					LinearLayout.LayoutParams.MATCH_PARENT,
+					LinearLayout.LayoutParams.WRAP_CONTENT
+				)
+				isHorizontalScrollBarEnabled = false
+			}
+
+			val strip = LinearLayout(requireContext()).apply {
+				orientation = LinearLayout.HORIZONTAL
+				setPadding((16 * density).toInt(), (12 * density).toInt(), 0, (12 * density).toInt())
+			}
+
+			images.take(10).forEach { (uri, _) ->
+				val thumb = ShapeableImageView(requireContext()).apply {
+					layoutParams = LinearLayout.LayoutParams(
+						(56 * density).toInt(),
+						(56 * density).toInt()
+					).apply {
+						marginEnd = (8 * density).toInt()
+					}
+					scaleType = ImageView.ScaleType.CENTER_CROP
+					shapeAppearanceModel = ShapeAppearanceModel.builder()
+						.setAllCornerSizes(8 * density)
+						.build()
+				}
+				thumb.setImageURI(uri)
+				strip.addView(thumb)
+			}
+
+			if (images.size > 10) {
+				strip.addView(
+					TextView(requireContext()).apply {
+						layoutParams = LinearLayout.LayoutParams(
+							LinearLayout.LayoutParams.WRAP_CONTENT,
+							LinearLayout.LayoutParams.WRAP_CONTENT
+						).apply {
+							gravity = Gravity.CENTER_VERTICAL
+							marginEnd = (8 * density).toInt()
+						}
+						text = "+ ${images.size - 10}"
+						setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+						setTextColor(ContextCompat.getColor(requireContext(), R.color.text_color))
+					}
+				)
+			}
+
+			scroll.addView(strip)
+			container.addView(scroll)
+		}
+
+		if (docs.isNotEmpty()) {
+			val row = LinearLayout(requireContext()).apply {
+				orientation = LinearLayout.HORIZONTAL
+				gravity = Gravity.CENTER_VERTICAL
+				setPadding((16 * density).toInt(), (12 * density).toInt(), (16 * density).toInt(), (12 * density).toInt())
+			}
+
+			val icon = ImageView(requireContext()).apply {
+				layoutParams = LinearLayout.LayoutParams((39 * density).toInt(), (39 * density).toInt()).apply {
+					marginStart = (5 * density).toInt()
+					marginEnd = (10 * density).toInt()
+				}
+				setImageResource(R.drawable.doc_32)
+				imageTintList = ColorStateList.valueOf(
+					ContextCompat.getColor(requireContext(), R.color.other_file_icon)
+				)
+			}
+
+			val texts = LinearLayout(requireContext()).apply {
+				orientation = LinearLayout.VERTICAL
+				layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+					marginStart = (8 * density).toInt()
+					marginEnd = (8 * density).toInt()
+				}
+			}
+
+			val name = TextView(requireContext()).apply {
+				layoutParams = LinearLayout.LayoutParams(
+					LinearLayout.LayoutParams.WRAP_CONTENT,
+					LinearLayout.LayoutParams.WRAP_CONTENT
+				)
+				text = docs.first().second.name
+				maxLines = 2
+				ellipsize = TextUtils.TruncateAt.END
+				applyIQStyles(IQStyles.iqChannelsStyles?.answer?.textMessage)
+			}
+
+			val size = TextView(requireContext()).apply {
+				layoutParams = LinearLayout.LayoutParams(
+					LinearLayout.LayoutParams.WRAP_CONTENT,
+					LinearLayout.LayoutParams.WRAP_CONTENT
+				)
+				text = android.text.format.Formatter.formatShortFileSize(
+					requireContext(), docs.first().second.length()
+				)
+				maxLines = 1
+				ellipsize = TextUtils.TruncateAt.END
+				applyIQStyles(IQStyles.iqChannelsStyles?.answer?.textMessage)
+			}
+
+			texts.addView(name)
+			texts.addView(size)
+			row.addView(icon)
+			row.addView(texts)
+
+			if (docs.size > 1) {
+				row.addView(
+					TextView(requireContext()).apply {
+						layoutParams = LinearLayout.LayoutParams(
+							LinearLayout.LayoutParams.WRAP_CONTENT,
+							LinearLayout.LayoutParams.WRAP_CONTENT
+						).apply {
+							marginStart = (8 * density).toInt()
+							marginEnd = (8 * density).toInt()
+						}
+						text = "+ ${docs.size - 1}"
+						maxLines = 1
+						applyIQStyles(IQStyles.iqChannelsStyles?.answer?.textMessage)
+					}
+				)
+			}
+
+			container.addView(row)
 		}
 	}
 
@@ -1537,8 +1754,41 @@ class ChatFragment : Fragment() {
 		replyingMessage = null
 	}
 
+	private fun setPmInputBlocked(blocked: Boolean) {
+		if (blocked) {
+			sendLayout?.visibility = View.GONE
+			tvNoPersonalManager?.visibility = View.VISIBLE
+			hideReplying()
+			hideSelectedFile()
+		} else {
+			sendLayout?.visibility = View.VISIBLE
+			tvNoPersonalManager?.visibility = View.GONE
+		}
+	}
+
+	private fun pmChatBlockedChanged(blocked: Boolean, chatId: Long?) {
+		if (chatType != ChatType.PERSONAL_MANAGER) {
+			return
+		}
+		if (blocked && chatId != null && chatId != 0L &&
+			currentChatId != null && chatId != currentChatId
+		) {
+			return
+		}
+		setPmInputBlocked(blocked)
+	}
+
+	private fun startReplying(chatMessage: ChatMessage) {
+		replyingMessage = chatMessage
+		clReply?.showReplyingMessage(chatMessage)
+		clReply?.post { maybeScrollToBottomOnNewMessage() }
+	}
+
 	private fun hideSelectedFile() {
 		clFile?.visibility = View.GONE
+		selectedFilesWrap?.visibility = View.GONE
+		selectedFilesContainer?.removeAllViews()
+		selectedFiles.clear()
 		sendButton?.isVisible = !sendText?.text.isNullOrEmpty()
 		selectedFile = null
 	}
@@ -1620,7 +1870,15 @@ class ChatFragment : Fragment() {
 			replyToMessageId = replyingMessage?.Id
 		}
 
-		if(selectedFile != null) {
+		if (selectedFiles.size > 1) {
+			val files = selectedFiles.toList()
+			selectedFiles.clear()
+
+			pendingSendFiles.clear()
+			pendingSendFiles.addAll(files.drop(1))
+
+			IQChannels.sendFile(files.first(), text, replyToMessageId)
+		} else if (selectedFile != null) {
 			IQChannels.sendFile(selectedFile, text, replyToMessageId)
 		} else {
 			IQChannels.send(text, replyToMessageId)
@@ -1666,11 +1924,100 @@ class ChatFragment : Fragment() {
 				channels = IQChannelsConfigRepository.config?.channels,
 				chatToOpen = channel,
 				disableSSLValidation = IQChannelsConfigRepository.config?.disableSSLValidation ?: false,
+								disableScreenshots = IQChannelsConfigRepository.config?.disableScreenshots ?: false,
 				uiOptions = IQChannelsConfigRepository.config?.uiOptions ?: UIOptions()
 			)
 		)
 		chatType = ChatType.REGULAR
 		IQChannelsConfigRepository.credentials?.let { IQChannels.login(it) }
+		offerLifecycle.tracker?.flush(ru.iqchannels.sdk.analytics.AnalyticsSkipReason.LEFT_CHANNEL)
+		refreshOfferTracking()
+	}
+
+	private fun refreshOfferTracking() {
+		val channel = IQChannels.config?.chatToOpen
+		val threshold = IQChannels.analytics.offerThresholdMs()
+		if (threshold == null || channel == null) {
+			teardownOfferTracking()
+			return
+		}
+		when (val outcome = offerLifecycle.refresh(channel, threshold)) {
+			is ru.iqchannels.sdk.analytics.TrackerLifecycle.RefreshOutcome.Recreated -> {
+				teardownOfferTracking()
+				attachOfferTracking(outcome.tracker)
+			}
+			is ru.iqchannels.sdk.analytics.TrackerLifecycle.RefreshOutcome.Unchanged -> {
+				if (offerWatcher == null) {
+					attachOfferTracking(outcome.tracker)
+				}
+			}
+			ru.iqchannels.sdk.analytics.TrackerLifecycle.RefreshOutcome.None -> Unit
+		}
+	}
+
+	private fun attachOfferTracking(tracker: ru.iqchannels.sdk.analytics.ViewabilityTracker) {
+		if (view == null) {
+			return
+		}
+		tracker.onRead = { messageId, durationMs ->
+			trackOffer(messageId, readDurationMs = durationMs, skipReason = null)
+		}
+		tracker.onSkipped = { messageId, reason ->
+			trackOffer(messageId, readDurationMs = null, skipReason = reason)
+		}
+
+		val currentRecycler = recycler ?: return
+		val currentAdapter = adapter ?: return
+		val watcher = ru.iqchannels.sdk.analytics.OfferVisibilityWatcher(
+			recyclerView = currentRecycler,
+			messageAt = { position -> currentAdapter.messageAt(position) }
+		)
+		watcher.onOfferShown = { message -> tracker.show(message.Id) }
+		watcher.onOfferHidden = { message ->
+			tracker.hide(message.Id, ru.iqchannels.sdk.analytics.AnalyticsSkipReason.SCROLLED_PAST)
+		}
+		watcher.start()
+		offerWatcher = watcher
+
+		offerTicker = viewLifecycleOwner.lifecycleScope.launch {
+			viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+				while (isActive) {
+					delay(250)
+					tracker.tick()
+				}
+			}
+		}
+	}
+
+	private fun teardownOfferTracking() {
+		offerWatcher?.stop()
+		offerWatcher = null
+		offerTicker?.cancel()
+		offerTicker = null
+	}
+
+	private fun trackOffer(
+		messageId: Long,
+		readDurationMs: Int?,
+		skipReason: ru.iqchannels.sdk.analytics.AnalyticsSkipReason?
+	) {
+		adapter?.findMessageById(messageId) ?: return
+		val channelId = IQChannels.auth?.Client?.ChannelId
+		val type: ru.iqchannels.sdk.analytics.AnalyticsEventType
+		val payload: Map<String, Any?>
+		if (readDurationMs != null) {
+			type = ru.iqchannels.sdk.analytics.AnalyticsEventType.OFFER_READ
+			payload = ru.iqchannels.sdk.analytics.AnalyticsEvent.offerReadPayload(
+				messageId, channelId, readDurationMs.toLong()
+			)
+		} else {
+			val reason = skipReason ?: return
+			type = ru.iqchannels.sdk.analytics.AnalyticsEventType.OFFER_SKIPPED
+			payload = ru.iqchannels.sdk.analytics.AnalyticsEvent.offerSkippedPayload(
+				messageId, channelId, reason
+			)
+		}
+		IQChannels.analytics.track(type, payload)
 	}
 
 	private fun sendChatEvent(event: IQChatEvent) {
@@ -1689,25 +2036,23 @@ class ChatFragment : Fragment() {
 	}
 
 	private fun checkForUnreadMessages(messages: List<ChatMessage>): MutableList<ChatMessage>? {
-		var messagesMutable: MutableList<ChatMessage>? = null
-
-		messages.find { !it.My && !it.Read && it.Text?.isNotBlank() == true }?.let { firstUnreadMsg ->
-			val index = messages.indexOf(firstUnreadMsg)
-			if (index == lastUnreadMsgIndex) {
-				return@let
-			}
-
-			lastUnreadMsgIndex = index
-			messagesMutable = messages.toMutableList()
-			val newMsgHeader = ChatMessage().apply {
-				Read = true
-				System = true
-				NewMsgHeader = true
-				Date = Date()
-			}
-			messagesMutable?.add(index, newMsgHeader)
+		val firstUnreadMsg = messages.find { !it.My && !it.Read && it.Text?.isNotBlank() == true }
+		if (firstUnreadMsg == null) {
+			lastUnreadMsgIndex = -1
+			return null
 		}
 
+		val index = messages.indexOf(firstUnreadMsg)
+		lastUnreadMsgIndex = index
+
+		val messagesMutable = messages.toMutableList()
+		val newMsgHeader = ChatMessage().apply {
+			Read = true
+			System = true
+			NewMsgHeader = true
+			Date = Date()
+		}
+		messagesMutable.add(index, newMsgHeader)
 		return messagesMutable
 	}
 
@@ -1727,11 +2072,10 @@ class ChatFragment : Fragment() {
 
 			val imageUrl: String? = if (message.File != null) message.File?.imageUrl else ""
 			val date = message.Date
-			val msg = message.Text
 
-			if (senderName != null && imageUrl != null && date != null && msg != null) {
+			if (senderName != null && imageUrl != null && date != null) {
 				ImagePreviewFragment.newInstance(
-					senderName, date, imageUrl, msg
+					senderName, date, imageUrl
 				).show(parentFragmentManager, "ImagePreviewFragment")
 			}
 		}
@@ -1745,11 +2089,10 @@ class ChatFragment : Fragment() {
 
 			val imageUrl = file.imageUrl ?: file.Url
 			val date = message.Date
-			val msg = message.Text ?: ""
 
 			if (senderName != null && imageUrl != null && date != null) {
 				ImagePreviewFragment.newInstance(
-					senderName, date, imageUrl, msg
+					senderName, date, imageUrl
 				).show(parentFragmentManager, "ImagePreviewFragment")
 			}
 		}
@@ -1763,9 +2106,7 @@ class ChatFragment : Fragment() {
 			when (action.Action) {
 				ActionType.POSTBACK -> sendAction(action)
 				ActionType.OPEN_URL -> {
-					val intent = Intent(Intent.ACTION_VIEW)
-					intent.setData(Uri.parse(action.URL))
-					startActivity(intent)
+					IQChannels.openLink(action.URL ?: return, null)
 				}
 
 				ActionType.SAY_SOMETHING -> sendMessage(action.Title)
@@ -1773,40 +2114,138 @@ class ChatFragment : Fragment() {
 			}
 		}
 
+		private var activeCopyPopup: PopupWindow? = null
+		private var copyPopupAnchor: View? = null
+
 		override fun onMessageLongClick(message: ChatMessage, anchor: View) {
-			if (!message.System) {
-				message.Text?.let { text ->
-					val popup = PopupMenu(anchor.context, anchor)
+			if (message.System) {
+				return
+			}
 
-					popup.menu.add(0, 1, 1, IQChannelsLanguage.iqChannelsLanguage.copy)
+			activeCopyPopup?.dismiss()
+			val popupAnchor = clampedMenuAnchor(anchor) ?: return
+			showMessageActionsMenu(message, popupAnchor)
+		}
 
-					popup.setOnMenuItemClickListener { item ->
-						when (item.itemId) {
-							1 -> {
-								message.Text?.let { text ->
-									val clipboard =
-										requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-									val clip = ClipData.newPlainText(text, text)
-									clipboard.setPrimaryClip(clip)
+		private fun showMessageActionsMenu(message: ChatMessage, anchor: View) {
+			val context = anchor.context
+			val content = LayoutInflater.from(context).inflate(R.layout.message_actions_menu, null)
+			val actionCopy = content.findViewById<View>(R.id.action_copy)
+			val actionReply = content.findViewById<View>(R.id.action_reply)
+			val divider = content.findViewById<View>(R.id.actions_divider)
+			content.findViewById<TextView>(R.id.tv_copy).text = IQChannelsLanguage.iqChannelsLanguage.copy
+			content.findViewById<TextView>(R.id.tv_reply).text = IQChannelsLanguage.iqChannelsLanguage.reply
 
-									val isXiaomi =
-										Build.MANUFACTURER.equals("xiaomi", ignoreCase = true)
-									val isBelowTiramisu =
-										Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+			val canCopy = !message.Text.isNullOrEmpty()
+			val canReply = message.Id > 0
+			if (!canCopy && !canReply) {
+				removeCopyPopupAnchor()
+				return
+			}
+			actionCopy.isVisible = canCopy
+			actionReply.isVisible = canReply
+			divider.isVisible = canCopy && canReply
 
-									if (isBelowTiramisu || isXiaomi) {
-										tnwMsgCopied?.show()
-									}
-								}
-								true
-							}
-							else -> false
-						}
-					}
+			val menuWidth = context.resources.displayMetrics.widthPixels / 2
+			val popup = PopupWindow(content, menuWidth, ViewGroup.LayoutParams.WRAP_CONTENT, true)
+			popup.isOutsideTouchable = true
+			popup.setBackgroundDrawable(ColorDrawable())
+			popup.elevation = 8f
 
-					popup.show()
+			actionCopy.setOnClickListener {
+				popup.dismiss()
+				copyMessageText(message)
+			}
+			actionReply.setOnClickListener {
+				popup.dismiss()
+				startReplying(message)
+			}
+			popup.setOnDismissListener {
+				if (activeCopyPopup === popup) {
+					activeCopyPopup = null
+				}
+				removeCopyPopupAnchor()
+			}
+
+			activeCopyPopup = popup
+
+			content.measure(
+				View.MeasureSpec.makeMeasureSpec(menuWidth, View.MeasureSpec.EXACTLY),
+				View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+			)
+			val menuHeight = content.measuredHeight
+
+			val anchorLocation = IntArray(2)
+			anchor.getLocationOnScreen(anchorLocation)
+			val screenWidth = context.resources.displayMetrics.widthPixels
+			val screenHeight = context.resources.displayMetrics.heightPixels
+
+			var xOffset = if (message.My) anchor.width - menuWidth else 0
+			val left = (anchorLocation[0] + xOffset).coerceIn(0, screenWidth - menuWidth)
+			xOffset = left - anchorLocation[0]
+
+			val fitsBelow = anchorLocation[1] + anchor.height + menuHeight <= screenHeight
+			val yOffset = if (fitsBelow) 0 else -(anchor.height + menuHeight)
+
+			popup.showAsDropDown(anchor, xOffset, yOffset)
+		}
+
+		private fun copyMessageText(message: ChatMessage) {
+			message.Text?.let { text ->
+				val clipboard =
+					requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+				val clip = ClipData.newPlainText(text, text)
+				clipboard.setPrimaryClip(clip)
+
+				val isXiaomi =
+					Build.MANUFACTURER.equals("xiaomi", ignoreCase = true)
+				val isBelowTiramisu =
+					Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+
+				if (isBelowTiramisu || isXiaomi) {
+					tnwMsgCopied?.show()
 				}
 			}
+		}
+
+		private fun clampedMenuAnchor(anchor: View): View? {
+			val rect = Rect()
+			if (!anchor.getGlobalVisibleRect(rect) || rect.isEmpty) {
+				return null
+			}
+			if (rect.width() == anchor.width && rect.height() == anchor.height) {
+				return anchor
+			}
+
+			val root = view as? ViewGroup ?: return anchor
+			val rootLocation = IntArray(2)
+			root.getLocationOnScreen(rootLocation)
+
+			val left = rect.left - rootLocation[0]
+			val top = rect.top - rootLocation[1]
+
+			val popupAnchor = View(root.context)
+			popupAnchor.visibility = View.INVISIBLE
+			val layoutParams = FrameLayout.LayoutParams(rect.width(), rect.height())
+			layoutParams.gravity = Gravity.TOP or Gravity.START
+			layoutParams.leftMargin = left
+			layoutParams.topMargin = top
+			popupAnchor.layoutParams = layoutParams
+			root.addView(popupAnchor)
+			popupAnchor.measure(
+				View.MeasureSpec.makeMeasureSpec(rect.width(), View.MeasureSpec.EXACTLY),
+				View.MeasureSpec.makeMeasureSpec(rect.height(), View.MeasureSpec.EXACTLY)
+			)
+			popupAnchor.layout(left, top, left + rect.width(), top + rect.height())
+			copyPopupAnchor = popupAnchor
+			return popupAnchor
+		}
+
+		private fun removeCopyPopupAnchor() {
+			copyPopupAnchor?.let { anchor ->
+				(anchor.parent as? ViewGroup)?.removeView(anchor)
+			}
+			copyPopupAnchor = null
 		}
 
 		override fun fileUploadException(errorMessage: String?) {

@@ -1,10 +1,16 @@
 package ru.iqchannels.sdk.app
 
+import android.app.Activity
+import android.app.Application
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.content.SharedPreferences
 import android.os.Handler
 import android.util.Log
 import android.webkit.MimeTypeMap
+import android.widget.Toast
 import com.google.gson.Gson
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineName
@@ -21,6 +27,7 @@ import ru.iqchannels.sdk.domain.models.ChatType
 import ru.iqchannels.sdk.localization.IQChannelsLanguage
 import ru.iqchannels.sdk.http.HttpCallback
 import ru.iqchannels.sdk.http.HttpClient
+import ru.iqchannels.sdk.http.HttpException
 import ru.iqchannels.sdk.http.HttpProgressCallback
 import ru.iqchannels.sdk.http.HttpRequest
 import ru.iqchannels.sdk.http.HttpSseListener
@@ -43,8 +50,10 @@ import ru.iqchannels.sdk.schema.ChatExceptionCode
 import ru.iqchannels.sdk.schema.ChatMessage
 import ru.iqchannels.sdk.schema.ChatMessageForm
 import ru.iqchannels.sdk.schema.ChatPayloadType
+import ru.iqchannels.sdk.schema.Client
 import ru.iqchannels.sdk.schema.ChatSettings
 import ru.iqchannels.sdk.schema.ChatSettingsQuery
+import ru.iqchannels.sdk.schema.ProductForm
 import ru.iqchannels.sdk.schema.ClientAuth
 import ru.iqchannels.sdk.schema.ClientTypingForm
 import ru.iqchannels.sdk.schema.FileImageSize
@@ -56,6 +65,7 @@ import ru.iqchannels.sdk.schema.LanguageQuery
 import ru.iqchannels.sdk.schema.LanguageResponse
 import ru.iqchannels.sdk.schema.MaxIdQuery
 import ru.iqchannels.sdk.schema.RatingPollClientAnswerInput
+import ru.iqchannels.sdk.schema.ResponseError
 import ru.iqchannels.sdk.schema.UploadedFile
 import ru.iqchannels.sdk.schema.User
 import java.io.File
@@ -75,18 +85,54 @@ object IQChannels {
 
 	private const val TAG = "iqchannels"
 	private const val ANONYMOUS_TOKEN = "anonymous_token"
+	private const val READ_FLUSH_DELAY_MILLIS = 500L
+	const val SDK_VERSION = "2.4.8"
 
 	// Config and login
 	internal var config: IQChannelsConfig? = null
 	private var client: HttpClient? = null
 	private var handler: Handler? = null // Always nonnull where used.
 	private var preferences: SharedPreferences? = null
+	private var appContext: Context? = null
+	private var analyticsSource: String? = null
+
+	internal val httpClient: HttpClient?
+		get() = client
+
+	fun openLink(url: String, message: ru.iqchannels.sdk.schema.ChatMessage?) {
+		val trackingId = ru.iqchannels.sdk.analytics.AnalyticsLink.trackingIdFromUrl(url)
+		if (trackingId != null) {
+			val payload = ru.iqchannels.sdk.analytics.AnalyticsEvent.linkClickPayload(
+				trackingId = trackingId,
+				messageId = message?.Id?.takeIf { it > 0 },
+				channelId = message?.ChatId?.takeIf { it > 0 }
+			)
+			analytics.track(ru.iqchannels.sdk.analytics.AnalyticsEventType.LINK_CLICK, payload)
+		}
+		val context = appContext ?: return
+		try {
+			val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+				.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+			context.startActivity(intent)
+		} catch (e: ActivityNotFoundException) {
+			IQLog.e(TAG, "No activity to open url")
+		}
+	}
+
+	internal val analytics by lazy {
+		ru.iqchannels.sdk.analytics.AnalyticsManager(
+			scope = coroutineScope,
+			isOnline = { ru.iqchannels.sdk.analytics.NetworkStateWatcher.isOnline(appContext) }
+		)
+	}
+
+	private val networkStateWatcher = ru.iqchannels.sdk.analytics.NetworkStateWatcher()
 
 	private var token: String? = null
 	var credentials: String? = null
 	private var signupName: String? = null
 
-	private val excHandler = CoroutineExceptionHandler { coroutineContext, throwable ->
+	private val excHandler = CoroutineExceptionHandler { _, throwable ->
 		IQLog.e(TAG, "IQChannels", throwable)
 	}
 
@@ -99,6 +145,7 @@ object IQChannels {
 	// Auth
 	var auth: ClientAuth? = null
 		private set
+	@Volatile
 	var authRequest: HttpRequest? = null
 		private set
 	var authFailed: Boolean = false
@@ -114,6 +161,15 @@ object IQChannels {
 	private var pushTokenSent = false
 	private var pushTokenAttempt = 0
 	private var pushTokenRequest: HttpRequest? = null
+
+	// Chat status
+	private val chatStatusTracker = ChatStatusTracker()
+	private var appLifecycleCallbacksRegistered = false
+
+	// Personal manager
+	internal var pmHasPersonalManager: Boolean? = null
+	internal var pmHasActiveChat: Boolean? = null
+	internal var pmChatExists: Boolean? = null
 
 	// Unread
 	private var unread = 0
@@ -154,6 +210,7 @@ object IQChannels {
 	private var readAttempt = 0
 	private val readQueue: MutableSet<Long>
 	private var readRequest: HttpRequest? = null
+	private var readFlushRunnable: Runnable? = null
 
 	// Send queue
 	private var localId: Long = 0
@@ -233,6 +290,8 @@ object IQChannels {
 
 	fun configure(context: Context, config: IQChannelsConfig) {
 		IQLogFileManager.init(context)
+		initAnalyticsContext(context)
+		config.source?.let { analyticsSource = it }
 		applySSLBypassIfNeeded(config)
 
 		config.channels?.let {
@@ -249,16 +308,85 @@ object IQChannels {
 			preferences = context.applicationContext.getSharedPreferences(
 				"IQChannels", Context.MODE_PRIVATE
 			)
+			preferences?.let { ru.iqchannels.sdk.analytics.AnalyticsIdentity.attachPreferences(it) }
 		}
 		database = DatabaseInstance.getDatabase(context)
 		messageDao = database?.messageDao()
+
+		registerAppLifecycleCallbacks(context)
+	}
+
+	private fun initPmState(client: Client?) {
+		pmHasPersonalManager =
+			(client?.PersonalManagerId ?: 0) > 0 || (client?.PersonalManagerGroupId ?: 0) > 0
+		pmHasActiveChat = client?.MultiChatsInfo?.PersonalManagerChatAvailable
+		pmChatExists = client?.MultiChatsInfo?.PersonalManagerChatExists
+	}
+
+	internal fun isPmInputBlocked(): Boolean {
+		if (pmHasPersonalManager != false) {
+			return false
+		}
+		return pmHasActiveChat != true
+	}
+
+	private fun personalManagerChanged(event: ChatEvent) {
+		val hasPm = event.HasPersonalManager ?: return
+		pmHasPersonalManager = hasPm
+		event.HasActivePmChat?.let {
+			pmHasActiveChat = it
+		}
+
+		val blocked = isPmInputBlocked()
+		IQLog.i(
+			TAG, String.format(
+				"Personal manager changed, hasPm=%b, hasActivePmChat=%s, blocked=%b",
+				hasPm, event.HasActivePmChat, blocked
+			)
+		)
+		for (listener in messageListeners) {
+			execute { listener.pmChatBlockedChanged(blocked, event.ChatId) }
+		}
+	}
+
+	private fun chatClosed(event: ChatEvent) {
+		val hasPm = event.HasPersonalManager ?: return
+		val currentChatId = messages?.firstOrNull()?.ChatId
+		if (currentChatId == null || currentChatId == event.ChatId) {
+			pmHasPersonalManager = hasPm
+			if (!hasPm) {
+				pmHasActiveChat = false
+			}
+		}
+
+		val blocked = isPmInputBlocked()
+		IQLog.i(
+			TAG, String.format(
+				"PM chat closed, chatId=%d, hasPm=%b, blocked=%b",
+				event.ChatId, hasPm, blocked
+			)
+		)
+		for (listener in messageListeners) {
+			execute { listener.pmChatBlockedChanged(blocked, event.ChatId) }
+		}
+	}
+
+	private fun initAnalyticsContext(context: Context) {
+		appContext = context.applicationContext
+		networkStateWatcher.start(context.applicationContext, onAvailable = {
+			analytics.onNetworkAvailable()
+		})
 	}
 
 	fun configureSystem(context: Context) {
+		initAnalyticsContext(context)
 		handler = Handler(context.applicationContext.mainLooper)
 		preferences = context.applicationContext.getSharedPreferences(
 			"IQChannels", Context.MODE_PRIVATE
 		)
+		preferences?.let { ru.iqchannels.sdk.analytics.AnalyticsIdentity.attachPreferences(it) }
+
+		registerAppLifecycleCallbacks(context)
 	}
 
 	fun configureClient(config: IQChannelsConfig) {
@@ -268,6 +396,7 @@ object IQChannels {
 			}
 
 			this.config = config
+			config.source?.let { analyticsSource = it }
 			applySSLBypassIfNeeded(config)
 			client = HttpClient(config.address, Rels(config.address))
 		}
@@ -326,6 +455,7 @@ object IQChannels {
 	private fun clear() {
 		clearAuth()
 		clearPushTokenState()
+		chatStatusTracker.reset()
 		clearUnread()
 		clearMessages()
 		clearMoreMessages()
@@ -338,12 +468,16 @@ object IQChannels {
 
 	// Auth
 	private fun clearAuth() {
+		analytics.reset()
 		authRequest?.cancel()
 		auth = null
 		authRequest = null
 		client?.clearToken()
 		signupName = null
 		authFailed = false
+		pmHasPersonalManager = null
+		pmHasActiveChat = null
+		pmChatExists = null
 		IQLog.d(TAG, "Cleared auth")
 	}
 
@@ -361,21 +495,30 @@ object IQChannels {
 			return
 		}
 
+		var request: HttpRequest? = null
 		val callback: HttpCallback<ClientAuth> = object : HttpCallback<ClientAuth> {
 			override fun onResult(result: ClientAuth?) {
+				if (request != null && authRequest !== request) {
+					IQLog.i(TAG, "Ignoring stale auth result, the request was cancelled")
+					return
+				}
 				result?.let {
 					execute { authComplete(result) }
 				}
 			}
 
 			override fun onException(exception: Exception) {
+				if (request != null && authRequest !== request) {
+					IQLog.i(TAG, "Ignoring stale auth exception, the request was cancelled")
+					return
+				}
 				execute { authException(exception) }
 			}
 		}
 
 		client?.let { client ->
 			authAttempt++
-			authRequest = if (credentials != null) {
+			request = if (credentials != null) {
 				config?.chatToOpen?.let { channel ->
 					credentials?.let { credentials ->
 						client.clientsIntegrationAuth(credentials, channel, callback)
@@ -386,6 +529,7 @@ object IQChannels {
 					client.clientsAuth(it, callback)
 				}
 			}
+			authRequest = request
 
 			IQLog.i(TAG, String.format("Authenticating, attempt=%d", authAttempt))
 			for (listener in listeners) {
@@ -396,8 +540,15 @@ object IQChannels {
 
 	private suspend fun auth2(): ClientAuth = suspendCoroutine { continuation ->
 
+		var request: HttpRequest? = null
 		val callback: HttpCallback<ClientAuth> = object : HttpCallback<ClientAuth> {
 			override fun onResult(result: ClientAuth?) {
+				if (request != null && authRequest !== request) {
+					continuation.resumeWithException(
+						CancellationException("Auth request was cancelled")
+					)
+					return
+				}
 				result?.let {
 					authFailed = false
 					continuation.resume(it)
@@ -405,6 +556,12 @@ object IQChannels {
 			}
 
 			override fun onException(exception: Exception) {
+				if (request != null && authRequest !== request) {
+					continuation.resumeWithException(
+						CancellationException("Auth request was cancelled")
+					)
+					return
+				}
 				authFailed = true
 				continuation.resumeWithException(exception)
 			}
@@ -412,7 +569,7 @@ object IQChannels {
 
 		client?.let { client ->
 			authAttempt++
-			authRequest = if (credentials != null) {
+			request = if (credentials != null) {
 				config?.chatToOpen?.let { channel ->
 					credentials?.let { credentials ->
 						client.clientsIntegrationAuth(credentials, channel, callback)
@@ -423,6 +580,7 @@ object IQChannels {
 					client.clientsAuth(it, callback)
 				}
 			}
+			authRequest = request
 
 			IQLog.i(TAG, String.format("Authenticating, attempt=%d", authAttempt))
 		}
@@ -476,8 +634,16 @@ object IQChannels {
 		authRequest = null
 		authFailed = false
 
+		analytics.configure(
+			clientIntegrationId = auth.Client?.CRMClientId,
+			projectId = auth.Client?.ProjectId,
+			config = auth.analytics,
+			source = analyticsSource
+		)
+
 		client?.let { client ->
 			this.auth = auth
+			initPmState(auth.Client)
 			authAttempt = 0
 			client.setToken(auth.Session?.Token)
 			IQLog.i(
@@ -490,6 +656,7 @@ object IQChannels {
 				execute { listener.authComplete(auth) }
 			}
 			sendPushToken()
+			chatStatusTracker.onAuthorized()
 			getChatSettings()
 			if (advancedUnreadListeners.isNotEmpty()) {
 				listenToAdvancedUnread()
@@ -520,20 +687,30 @@ object IQChannels {
 			return
 		}
 
+		var request: HttpRequest? = null
 		val callback: HttpCallback<ClientAuth> = object : HttpCallback<ClientAuth> {
 			override fun onResult(result: ClientAuth?) {
+				if (request != null && authRequest !== request) {
+					IQLog.i(TAG, "Ignoring stale anonymous auth result, the request was cancelled")
+					return
+				}
 				result?.let {
 					execute { authComplete(result) }
 				}
 			}
 
 			override fun onException(exception: Exception) {
+				if (request != null && authRequest !== request) {
+					IQLog.i(TAG, "Ignoring stale anonymous auth exception, the request was cancelled")
+					return
+				}
 				execute { authAnonymousException(exception) }
 			}
 		}
 
 		authAttempt++
-		authRequest = token?.let { client?.clientsAuth(it, callback) }
+		request = token?.let { client?.clientsAuth(it, callback) }
+		authRequest = request
 		IQLog.i(TAG, String.format("Authenticating anonymous, attempt=%d", authAttempt))
 		for (listener in listeners) {
 			execute { listener.authenticating() }
@@ -732,6 +909,47 @@ object IQChannels {
 		IQLog.d(TAG, "Cleared push token state")
 	}
 
+	internal fun httpClient(): HttpClient? {
+		return client
+	}
+
+	internal fun setChatActive(active: Boolean) {
+		chatStatusTracker.setChatActive(active)
+	}
+
+	private fun registerAppLifecycleCallbacks(context: Context) {
+		if (appLifecycleCallbacksRegistered) {
+			return
+		}
+		val application = context.applicationContext as? Application ?: return
+		appLifecycleCallbacksRegistered = true
+
+		val startedActivities = java.util.concurrent.atomic.AtomicInteger(0)
+		application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+			override fun onActivityStarted(activity: Activity) {
+				if (startedActivities.incrementAndGet() == 1) {
+					chatStatusTracker.setAppInForeground(true)
+				}
+			}
+
+			override fun onActivityStopped(activity: Activity) {
+				if (startedActivities.decrementAndGet() == 0) {
+					chatStatusTracker.setAppInForeground(false)
+				}
+			}
+
+			override fun onActivityCreated(activity: Activity, savedInstanceState: android.os.Bundle?) {}
+
+			override fun onActivitySaveInstanceState(activity: Activity, outState: android.os.Bundle) {}
+
+			override fun onActivityResumed(activity: Activity) {}
+
+			override fun onActivityPaused(activity: Activity) {}
+
+			override fun onActivityDestroyed(activity: Activity) {}
+		})
+	}
+
 	private fun sendPushToken() {
 		if (auth == null) {
 			return
@@ -756,8 +974,8 @@ object IQChannels {
 								execute { onSentPushToken() }
 							}
 
-							override fun onException(e: Exception) {
-								execute { onFailedToSendPushToken(e) }
+							override fun onException(exception: Exception) {
+								execute { onFailedToSendPushToken(exception) }
 							}
 						})
 					} else {
@@ -766,8 +984,8 @@ object IQChannels {
 								execute { onSentPushToken() }
 							}
 
-							override fun onException(e: Exception) {
-								execute { onFailedToSendPushToken(e) }
+							override fun onException(exception: Exception) {
+								execute { onFailedToSendPushToken(exception) }
 							}
 						})
 					}
@@ -989,11 +1207,12 @@ object IQChannels {
 		}
 
 		val delaySec = Retry.delaySeconds(advancedUnreadEventsAttempt)
-		handler?.postDelayed({ listenToAdvancedUnread() }, (delaySec * 1000).toLong())
+		val delayMillis = Retry.jitteredDelayMillis(advancedUnreadEventsAttempt)
+		handler?.postDelayed({ listenToAdvancedUnread() }, delayMillis)
 		IQLog.e(
 			TAG, String.format(
-				"Failed to listen to advancedUnreadEvents, will retry in %d seconds, exc=%s",
-				delaySec, e
+				"Failed to listen to advancedUnreadEvents, will retry in %.1f seconds, exc=%s",
+				delayMillis / 1000.0, e
 			)
 		)
 	}
@@ -1073,8 +1292,8 @@ object IQChannels {
 			advancedUnreadRequest = client.getAdvancedUnread(
 				query,
 				object : HttpCallback<AdvancedUnread> {
-					override fun onResult(advancedUnreadResult: AdvancedUnread?) {
-						advancedUnreadReceived(advancedUnreadResult)
+					override fun onResult(result: AdvancedUnread?) {
+						advancedUnreadReceived(result)
 					}
 
 					override fun onException(exception: Exception) {
@@ -1097,9 +1316,9 @@ object IQChannels {
 		}
 		fileСhooser = false
 
-		if (messages != null) {
+		messages?.let { currentMessages ->
 			listenToEvents()
-			val copy: List<ChatMessage> = ArrayList(messages)
+			val copy: List<ChatMessage> = ArrayList(currentMessages)
 			execute { listener.messagesLoaded(copy) }
 		}
 
@@ -1146,33 +1365,27 @@ object IQChannels {
 					channel,
 					query,
 					object : HttpCallback<List<ChatMessage>> {
-						override fun onResult(messages: List<ChatMessage>?) {
-							if (!messages.isNullOrEmpty()){
-								for(message in messages) {
+						override fun onResult(result: List<ChatMessage>?) {
+							if (result == null) {
+								return
+							}
+
+							if (result.isNotEmpty()) {
+								for (message in result) {
 									messageDao?.insertMessage(message.toDatabaseMessage())
 								}
 							}
 
-							var chatId = messages?.firstOrNull { it.ClientId == auth?.Client?.Id }?.ChatId
-
-							if (chatId == 0L){
-								chatId = messages?.last()?.ChatId
-							}
-
 							messageDao?.deleteMessageByLocalId(0)
 							messageDao?.deleteMessageByChatId(0)
-							val databaseMessages = messageDao?.getAllMessages()
-							var copy: MutableList<ChatMessage> = ArrayList(messages)
-//							checkUnsendMessages(databaseMessages, chatId ?: 0L).let {copy += it} !!!
+							val copy: MutableList<ChatMessage> = ArrayList(result)
 
 							if(!isInfoChat) {
 								autoGreeting?.let {
 									copy.add(autoGreeting)
 								}
 							}
-							messages?.let {
-								execute { messagesLoaded(copy) }
-							}
+							execute { messagesLoaded(copy) }
 						}
 
 						override fun onException(exception: Exception) {
@@ -1429,9 +1642,9 @@ object IQChannels {
 						channel,
 						query,
 						object : HttpCallback<List<ChatMessage>> {
-							override fun onResult(messages: List<ChatMessage>?) {
-								messages?.let {
-									execute { moreMessagesLoaded(messages) }
+							override fun onResult(result: List<ChatMessage>?) {
+								result?.let {
+									execute { moreMessagesLoaded(result) }
 								}
 							}
 
@@ -1486,6 +1699,8 @@ object IQChannels {
 		IQLog.d(TAG, "Cleared events")
 	}
 
+	internal var eventsReconnectPending = false
+
 	private fun listenToEvents() {
 		if (eventsRequest != null) {
 			return
@@ -1522,9 +1737,17 @@ object IQChannels {
 					channel,
 					query,
 					object : HttpSseListener<List<ChatEvent>> {
-						override fun onConnected() {}
-						override fun onEvent(events: List<ChatEvent>) {
-							execute { eventsReceived(events) }
+						override fun onConnected() {
+							execute {
+								if (eventsReconnectPending) {
+									eventsReconnectPending = false
+									IQLog.i(TAG, "Events stream reconnected, reloading messages")
+									loadMessages(null)
+								}
+							}
+						}
+						override fun onEvent(event: List<ChatEvent>) {
+							execute { eventsReceived(event) }
 						}
 
 						override fun onException(e: Exception?) {
@@ -1550,12 +1773,13 @@ object IQChannels {
 			return
 		}
 
-		val delaySec = Retry.delaySeconds(eventsAttempt)
-		handler?.postDelayed({ listenToEvents() }, (delaySec * 1000).toLong())
+		eventsReconnectPending = true
+		val delayMillis = Retry.jitteredDelayMillis(eventsAttempt)
+		handler?.postDelayed({ listenToEvents() }, delayMillis)
 		IQLog.e(
 			TAG, String.format(
-				"Failed to listen to events, will retry in %d seconds, exc=%s",
-				delaySec, e
+				"Failed to listen to events, will retry in %.1f seconds, exc=%s",
+				delayMillis / 1000.0, e
 			)
 		)
 	}
@@ -1569,6 +1793,8 @@ object IQChannels {
 			IQLog.i(TAG, String.format("Failed to listen to events, exc=%s", e))
 			return
 		}
+
+		eventsReconnectPending = true
 		handler?.postDelayed({ listenToEvents() }, 1000)
 		IQLog.e(TAG, String.format("Failed to listen to events, will retry in 1 seconds, exc=%s", e))
 	}
@@ -1670,16 +1896,36 @@ object IQChannels {
 		if (message.Read) {
 			return
 		}
+		message.Read = true
 		CoroutineScope(Dispatchers.IO).launch {
 			val dbMessage = message.toDatabaseMessage().copy(read = true)
 			messageDao?.insertMessage(dbMessage)
 			listenToUnread()
 		}
 		readQueue.add(message.Id)
-		sendRead()
+		scheduleRead()
+	}
+
+	private fun scheduleRead() {
+		if (readFlushRunnable != null) {
+			return
+		}
+		val runnable = Runnable {
+			readFlushRunnable = null
+			sendRead()
+		}
+		readFlushRunnable = runnable
+		val handler = this.handler
+		if (handler != null) {
+			handler.postDelayed(runnable, READ_FLUSH_DELAY_MILLIS)
+		} else {
+			runnable.run()
+		}
 	}
 
 	private fun clearRead() {
+		readFlushRunnable?.let { handler?.removeCallbacks(it) }
+		readFlushRunnable = null
 		readRequest?.cancel()
 		readAttempt = 0
 		readRequest = null
@@ -1799,7 +2045,7 @@ object IQChannels {
 		user.Online = true
 		user.Id = 1
 		val message = ChatMessage(user, localId)
-		message.Text = "2.4.8"
+		message.Text = SDK_VERSION
 		messages?.add(message)
 		for (listener in messageListeners) {
 			execute {
@@ -1892,6 +2138,9 @@ object IQChannels {
 
 	internal fun sendFile(message: ChatMessage, sendAttempt: Int, changeErrorStatus: Boolean) {
 		if (auth == null) {
+			return
+		}
+		if (message.Cancelled) {
 			return
 		}
 		if (message.UploadRequest != null) {
@@ -2008,6 +2257,10 @@ object IQChannels {
 		}
 		messageDelete(message)
 		message.UploadRequest?.cancel()
+		message.UploadRequest = null
+		message.Sending = false
+		message.Cancelled = true
+		sendingFile = false
 
 		for (listener in messageListeners) {
 			execute { listener.messageCancelled(message) }
@@ -2108,9 +2361,45 @@ object IQChannels {
 		}
 	}
 
+	private fun isSendRejectedByServer(exception: Exception): Boolean {
+		if (exception is HttpException) {
+			return exception.code == 422
+		}
+		return false
+	}
+
+	private fun showSendRejectedError(exception: Exception) {
+		val text = try {
+			val body = exception.message?.substringAfter('\n')
+			Gson().fromJson(body, ResponseError::class.java)?.Text
+		} catch (e: Exception) {
+			null
+		}
+		if (text != null && appContext != null) {
+			execute {
+				Toast.makeText(appContext, text, Toast.LENGTH_LONG).show()
+			}
+		}
+		IQLog.e(TAG, String.format("Message send rejected by the server, exc=%s", exception))
+	}
+
 	private fun sendException(exception: Exception, form: ChatMessageForm, sendAttempt: Int) {
 		if (auth == null) {
 			IQLog.i(TAG, String.format("Failed to send a message, exc=%s", exception))
+			return
+		}
+
+		if (isSendRejectedByServer(exception)) {
+			showSendRejectedError(exception)
+			val existing = getMessageByLocalId(form.LocalId)
+			if (existing != null) {
+				existing.Error = true
+				existing.Sending = false
+				insertMessageToDatabase(existing)
+				for (listener in messageListeners) {
+					execute { listener.messageUpdated(existing) }
+				}
+			}
 			return
 		}
 
@@ -2155,9 +2444,26 @@ object IQChannels {
 			return
 		}
 
+		if (isSendRejectedByServer(exception)) {
+			showSendRejectedError(exception)
+			message.Error = true
+			message.Sending = false
+			message.UploadProgress = 0
+			insertMessageToDatabase(message)
+			for (listener in messageListeners) {
+				execute { listener.messageUpdated(message) }
+			}
+			return
+		}
+
 		sendingFile = false
 		message.UploadProgress = 0
 		message.UploadRequest = null
+
+		if (message.Cancelled) {
+			IQLog.i(TAG, "File message upload was cancelled")
+			return
+		}
 
 		// Resend after 3 seconds if there are less than 3 attempts
 		if(sendAttempt <= 3) {
@@ -2335,6 +2641,32 @@ object IQChannels {
 		)
 	}
 
+	// Products
+	internal fun acceptOrDeclineProduct(
+		messageId: Long,
+		productId: Long,
+		isAccept: Boolean,
+		callback: HttpCallback<Void>
+	) {
+		if (auth == null) {
+			return
+		}
+
+		val form = ProductForm(messageId, productId)
+		if (isAccept) {
+			client?.acceptProduct(form, callback)
+		} else {
+			client?.declineProduct(form, callback)
+		}
+
+		IQLog.i(
+			TAG, String.format(
+				"Sent product offer response, messageId=%d, productId=%d, isAccept=%b",
+				messageId, productId, isAccept
+			)
+		)
+	}
+
 	// Typing
 	internal fun sendTyping() {
 		if (auth == null) {
@@ -2356,7 +2688,7 @@ object IQChannels {
 					}
 
 					override fun onException(exception: Exception) {
-						IQLog.e("sendTypingRequest", exception.localizedMessage)
+						IQLog.e("sendTypingRequest", exception.localizedMessage ?: exception.toString())
 					}
 				})
 
@@ -2432,8 +2764,12 @@ object IQChannels {
 			ChatEventType.MESSAGE_READ -> messageRead(event)
 			ChatEventType.RATING_IGNORED -> ratingIgnored(event)
 			ChatEventType.TYPING -> messageTyping(event)
-			ChatEventType.CHAT_CLOSED -> systemChat = false
+			ChatEventType.CHAT_CLOSED -> {
+				systemChat = false
+				chatClosed(event)
+			}
 			ChatEventType.CLOSE_SYSTEM_CHAT -> systemChat = false
+			ChatEventType.PERSONAL_MANAGER_CHANGED -> personalManagerChanged(event)
 			ChatEventType.FILE_UPDATED -> fileUpdated(event)
 			ChatEventType.CHAT_SUBTITLE_CHANGED -> chatSubtitleChanged(event)
 			else -> IQLog.i(TAG, String.format("applyEvent: %s", event.Type))
@@ -2508,9 +2844,9 @@ object IQChannels {
 				}
 			}
 
-			oldMessage?.let { oldMessage ->
-				messages?.remove(oldMessage)
-				IQLog.i(TAG, String.format("Deleted message, messageId=%d", oldMessage.Id))
+			oldMessage?.let { messageToRemove ->
+				messages?.remove(messageToRemove)
+				IQLog.i(TAG, String.format("Deleted message, messageId=%d", messageToRemove.Id))
 			}
 
 			CoroutineScope(Dispatchers.IO).launch {

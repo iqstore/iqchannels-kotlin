@@ -15,6 +15,7 @@ import android.view.MenuItem
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.appcompat.app.ActionBarDrawerToggle
 import androidx.appcompat.app.AppCompatActivity
@@ -60,6 +61,7 @@ class IQAppActivity :
 	private var advancedUnread: Cancellable? = null
 
 	private var customNavBarEnabled = false
+	private var screenshotsBlocked = false
 
 	private var preferences: SharedPreferences? = null
 	private var token: String? = null
@@ -122,7 +124,11 @@ class IQAppActivity :
 			TestingType.SingleChat -> {
 				IQChannels.configure(
 					this,
-					IQChannelsConfig(address, channels, chatToOpen, true, UIOptions(true))
+					IQChannelsConfig(
+						address, channels, chatToOpen, true, true,
+						disableScreenshots = screenshotsBlocked,
+						uiOptions = UIOptions(true)
+					)
 				)
 				token = preferences?.getString("anonymous_token", null)
 				if (token != null && token?.isEmpty() == false) {
@@ -196,7 +202,11 @@ class IQAppActivity :
 
 				IQChannels.configure(
 					this,
-					IQChannelsConfig(address, channels, chatToOpen, true, UIOptions(true))
+					IQChannelsConfig(
+						address, channels, chatToOpen, true, true,
+						disableScreenshots = screenshotsBlocked,
+						uiOptions = UIOptions(true)
+					)
 				)
 				IQChannels.login("101")
 
@@ -236,13 +246,41 @@ class IQAppActivity :
 							context = this,
 							config = IQChannelsConfig2(
 								address = address,
-								channels = channels.toList()
+								channels = channels.toList(),
+								true,
+								true,
+								screenshotsBlocked
 							),
 							credentials = "101"
 						)
 					}
 					null -> Unit
 				}
+				return false
+			}
+
+			R.id.nav_toggle_screenshots -> {
+				screenshotsBlocked = !screenshotsBlocked
+				item.title = if (screenshotsBlocked) {
+					"Запрет скриншотов: ВКЛ"
+				} else {
+					"Запрет скриншотов: ВЫКЛ"
+				}
+				item.isChecked = screenshotsBlocked
+
+				if (screenshotsBlocked) {
+					window.setFlags(
+						WindowManager.LayoutParams.FLAG_SECURE,
+						WindowManager.LayoutParams.FLAG_SECURE
+					)
+				} else {
+					window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+				}
+				Toast.makeText(
+					this,
+					if (screenshotsBlocked) "Скриншоты заблокированы" else "Скриншоты разрешены",
+					Toast.LENGTH_SHORT
+				).show()
 				return false
 			}
 

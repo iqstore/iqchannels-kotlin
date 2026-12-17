@@ -23,7 +23,9 @@ import ru.iqchannels.sdk.app.AdvancedUnreadResult
 import ru.iqchannels.sdk.domain.models.ChatType
 import ru.iqchannels.sdk.rels.Rels
 import ru.iqchannels.sdk.schema.ChannelsQuery
+import ru.iqchannels.sdk.schema.ChatStatusRequest
 import ru.iqchannels.sdk.schema.ChatEvent
+import ru.iqchannels.sdk.schema.ProductForm
 import ru.iqchannels.sdk.schema.ChatEventQuery
 import ru.iqchannels.sdk.schema.ChatMessage
 import ru.iqchannels.sdk.schema.ChatMessageForm
@@ -141,9 +143,9 @@ class HttpClient(
 			req,
 			type,
 			object : HttpCallback<ru.iqchannels.sdk.schema.Response<ClientAuth>> {
-				override fun onResult(response: ru.iqchannels.sdk.schema.Response<ClientAuth>?) {
-					val map = response?.Rels?.let { rels.map(it) }
-					val auth = response?.Result
+				override fun onResult(result: ru.iqchannels.sdk.schema.Response<ClientAuth>?) {
+					val map = result?.Rels?.let { rels.map(it) }
+					val auth = result?.Result
 					if (auth != null) {
 						rels.clientAuth(auth, map)
 					}
@@ -171,9 +173,9 @@ class HttpClient(
 			req,
 			type,
 			object : HttpCallback<ru.iqchannels.sdk.schema.Response<ClientAuth>> {
-				override fun onResult(response: ru.iqchannels.sdk.schema.Response<ClientAuth>?) {
-					val map = response?.Rels?.let { rels.map(it) }
-					val auth = response?.Result
+				override fun onResult(result: ru.iqchannels.sdk.schema.Response<ClientAuth>?) {
+					val map = result?.Rels?.let { rels.map(it) }
+					val auth = result?.Result
 					if (auth != null) {
 						rels.clientAuth(auth, map)
 					}
@@ -207,15 +209,15 @@ class HttpClient(
 			req,
 			type,
 			object : HttpCallback<ru.iqchannels.sdk.schema.Response<ClientAuth>> {
-				override fun onResult(response: ru.iqchannels.sdk.schema.Response<ClientAuth>?) {
-					val map = response?.Rels?.let { rels.map(it) }
-					val auth = response?.Result
+				override fun onResult(result: ru.iqchannels.sdk.schema.Response<ClientAuth>?) {
+					val map = result?.Rels?.let { rels.map(it) }
+					val auth = result?.Result
 					if (auth == null) {
 						IQLog.e(
 							TAG,
 							String.format(
 								"integration_auth returned no Result, ok=%s, error=%s",
-								response?.OK, response?.Error
+								result?.OK, result?.Error
 							)
 						)
 					}
@@ -223,6 +225,28 @@ class HttpClient(
 						rels.clientAuth(auth, map)
 					}
 					callback.onResult(auth)
+				}
+
+				override fun onException(exception: Exception) {
+					callback.onException(exception)
+				}
+			}
+		)
+	}
+
+	fun sendAnalyticsEvent(
+		event: ru.iqchannels.sdk.analytics.AnalyticsEvent,
+		callback: HttpCallback<Void>
+	): HttpRequest {
+		val path = "/analytics/events"
+
+		return post<Any>(
+			path,
+			event,
+			null,
+			object : HttpCallback<ru.iqchannels.sdk.schema.Response<Any>> {
+				override fun onResult(result: ru.iqchannels.sdk.schema.Response<Any>?) {
+					callback.onResult(null)
 				}
 
 				override fun onException(exception: Exception) {
@@ -268,6 +292,79 @@ class HttpClient(
 			path,
 			input,
 			null,
+			object : HttpCallback<ru.iqchannels.sdk.schema.Response<Any>> {
+				override fun onResult(result: ru.iqchannels.sdk.schema.Response<Any>?) {
+					callback.onResult(null)
+				}
+
+				override fun onException(exception: Exception) {
+					callback.onException(exception)
+				}
+			})
+	}
+
+	// Chat status
+	fun clientsEventsStatusChat(
+		clientId: Long,
+		statusChat: String,
+		callback: HttpCallback<Void>
+	): HttpRequest {
+		val path = "/clients/events/status_chat"
+		val input = ChatStatusRequest(clientId, statusChat)
+		val type: TypeToken<ru.iqchannels.sdk.schema.Response<Any>> =
+			object : TypeToken<ru.iqchannels.sdk.schema.Response<Any>>() {}
+
+		return post(
+			path,
+			input,
+			type,
+			object : HttpCallback<ru.iqchannels.sdk.schema.Response<Any>> {
+				override fun onResult(result: ru.iqchannels.sdk.schema.Response<Any>?) {
+					callback.onResult(null)
+				}
+
+				override fun onException(exception: Exception) {
+					callback.onException(exception)
+				}
+			})
+	}
+
+	// Products
+	fun acceptProduct(
+		form: ProductForm,
+		callback: HttpCallback<Void>
+	): HttpRequest {
+		val path = "/chats/messages/accept_product"
+		val type: TypeToken<ru.iqchannels.sdk.schema.Response<Any>> =
+			object : TypeToken<ru.iqchannels.sdk.schema.Response<Any>>() {}
+
+		return post(
+			path,
+			form,
+			type,
+			object : HttpCallback<ru.iqchannels.sdk.schema.Response<Any>> {
+				override fun onResult(result: ru.iqchannels.sdk.schema.Response<Any>?) {
+					callback.onResult(null)
+				}
+
+				override fun onException(exception: Exception) {
+					callback.onException(exception)
+				}
+			})
+	}
+
+	fun declineProduct(
+		form: ProductForm,
+		callback: HttpCallback<Void>
+	): HttpRequest {
+		val path = "/chats/messages/decline_product"
+		val type: TypeToken<ru.iqchannels.sdk.schema.Response<Any>> =
+			object : TypeToken<ru.iqchannels.sdk.schema.Response<Any>>() {}
+
+		return post(
+			path,
+			form,
+			type,
 			object : HttpCallback<ru.iqchannels.sdk.schema.Response<Any>> {
 				override fun onResult(result: ru.iqchannels.sdk.schema.Response<Any>?) {
 					callback.onResult(null)
@@ -714,7 +811,7 @@ class HttpClient(
 		progressCallback: HttpProgressCallback?
 	): HttpRequest {
 		val params: MutableMap<String, String> = HashMap()
-		if (mimeType != null && mimeType.startsWith("image/")) {
+		if (mimeType.startsWith("image/")) {
 			params["Type"] = "image"
 		} else {
 			params["Type"] = "file"
@@ -732,13 +829,13 @@ class HttpClient(
 			files,
 			resultType,
 			object : HttpCallback<ru.iqchannels.sdk.schema.Response<UploadedFile>> {
-				override fun onResult(response: ru.iqchannels.sdk.schema.Response<UploadedFile>?) {
-					val map = response?.Rels?.let { rels.map(it) }
-					val file = response?.Result
-					if (file != null) {
-						rels.file(file, map)
+				override fun onResult(result: ru.iqchannels.sdk.schema.Response<UploadedFile>?) {
+					val map = result?.Rels?.let { rels.map(it) }
+					val uploadedFile = result?.Result
+					if (uploadedFile != null) {
+						rels.file(uploadedFile, map)
 					}
-					callback.onResult(file)
+					callback.onResult(uploadedFile)
 				}
 
 				override fun onException(exception: Exception) {

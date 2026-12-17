@@ -2,6 +2,7 @@ package ru.iqchannels.sdk.ui.rv
 
 import android.annotation.SuppressLint
 import android.content.res.ColorStateList
+import android.content.res.Resources
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.text.Html
@@ -11,9 +12,12 @@ import android.text.Spanned
 import android.text.method.LinkMovementMethod
 import android.text.style.URLSpan
 import android.text.util.Linkify
+import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
+import android.widget.Button
 import android.view.ViewGroup
+import androidx.constraintlayout.widget.ConstraintLayout
 import android.view.textclassifier.TextClassificationManager
 import android.view.textclassifier.TextLinks
 import android.widget.ImageButton
@@ -33,6 +37,7 @@ import com.bumptech.glide.load.resource.bitmap.GranularRoundedCorners
 import io.noties.markwon.Markwon
 import java.text.DateFormat
 import java.text.DecimalFormat
+import ru.iqchannels.sdk.IQLog
 import ru.iqchannels.sdk.R
 import ru.iqchannels.sdk.applyIQStyles
 import ru.iqchannels.sdk.databinding.ItemOtherMessageBinding
@@ -41,6 +46,8 @@ import ru.iqchannels.sdk.schema.Action
 import ru.iqchannels.sdk.schema.ChatMessage
 import ru.iqchannels.sdk.schema.ChatPayloadType
 import ru.iqchannels.sdk.schema.FileValidState
+import ru.iqchannels.sdk.schema.Product
+import ru.iqchannels.sdk.schema.ProductOfferState
 import ru.iqchannels.sdk.schema.Rating
 import ru.iqchannels.sdk.schema.RatingPollClientAnswerInput
 import ru.iqchannels.sdk.schema.RatingState
@@ -75,7 +82,7 @@ interface RatingPollListener {
 		pollId: Long,
 		callback: HttpCallback<Void>
 	)
-	fun onRatingPollFinished(value: Int?)
+	fun onRatingPollFinished(rating: Rating, value: Int?): Boolean
 	fun onRatingRenderQuestion()
 }
 
@@ -246,13 +253,20 @@ internal class OtherMessageViewHolder(
 				rvButtons.visibility = View.GONE
 				clDropdownBtns.visibility = View.GONE
 				rvCardButtons.visibility = View.GONE
+				llProductButtons.visibility = View.GONE
+				llProductButtons.removeAllViews()
 				ratingPoll.root.visibility = View.GONE
 				changeSegment.root.visibility = View.GONE
-			}
 
-			otherText.setOnLongClickListener {
-				itemClickListener.onMessageLongClick(message, otherText)
-				true
+				(otherFileTexts.layoutParams as? ConstraintLayout.LayoutParams)?.let { params ->
+					params.width = ConstraintLayout.LayoutParams.WRAP_CONTENT
+					otherFileTexts.layoutParams = params
+				}
+
+				(otherText.layoutParams as? ConstraintLayout.LayoutParams)?.let { params ->
+					params.width = ConstraintLayout.LayoutParams.WRAP_CONTENT
+					otherText.layoutParams = params
+				}
 			}
 
 			val file = message.File
@@ -342,6 +356,7 @@ internal class OtherMessageViewHolder(
 				val phonePattern = Pattern.compile("7\\d{10}")
 				Linkify.addLinks(spannable, phonePattern, "tel:")
 
+				ru.iqchannels.sdk.analytics.replaceUrlSpansWithTracking(spannable, message)
 				otherText.text = spannable
 				otherText.movementMethod = LinkMovementMethod.getInstance()
 				otherText.linksClickable = true
@@ -363,23 +378,12 @@ internal class OtherMessageViewHolder(
 					IQStyles.iqChannelsStyles?.messages?.replyLeftLineOperator?.getColorInt(root.context)?.let {
 						otherReply.setVerticalDividerColorInt(it)
 					}
-					otherReply.layoutParams = lp
+					otherReply.layoutParams = LinearLayout.LayoutParams(
+						LinearLayout.LayoutParams.WRAP_CONTENT,
+						LinearLayout.LayoutParams.WRAP_CONTENT
+					)
 
-					otherReply.post {
-						if (otherReply.width > clTexts.width) {
-							val layoutParams: LinearLayout.LayoutParams = LinearLayout.LayoutParams(
-								otherReply.width,
-								LinearLayout.LayoutParams.WRAP_CONTENT
-							)
-							clTexts.layoutParams = layoutParams
-						} else {
-							val layoutParams: LinearLayout.LayoutParams = LinearLayout.LayoutParams(
-								clTexts.width,
-								LinearLayout.LayoutParams.WRAP_CONTENT
-							)
-							otherReply.layoutParams = layoutParams
-						}
-					}
+					syncReplyAndTextWidths(rootViewDimens.first)
 
 					otherReply.setOnClickListener {
 						itemClickListener.onReplyMessageClick(replyMsg)
@@ -422,7 +426,7 @@ internal class OtherMessageViewHolder(
 							}
 							btn.id = View.generateViewId()
 							btn.setSingleChoice(singleChoice)
-							btn.setOnClickListener { v: View? ->
+							btn.setOnClickListener { _ ->
 								itemClickListener.onButtonClick(
 									message,
 									singleChoice
@@ -441,17 +445,17 @@ internal class OtherMessageViewHolder(
 					rvButtons.layoutParams = params
 
 
-					val adapter = ButtonsAdapter(object : ButtonsAdapter.ClickListener {
+					val buttonsAdapter = ButtonsAdapter(object : ButtonsAdapter.ClickListener {
 						override fun onClick(item: SingleChoice) {
 							itemClickListener.onButtonClick(message, item)
 						}
 					})
-					adapter.setItems(
+					buttonsAdapter.setItems(
 						message.SingleChoices?.filter { it.Deleted != true }
 					)
 
-					if(adapter.itemCount != 0) {
-						rvButtons.adapter = adapter
+					if(buttonsAdapter.itemCount != 0) {
+						rvButtons.adapter = buttonsAdapter
 						rvButtons.visibility = View.VISIBLE
 					}
 				}
@@ -469,13 +473,120 @@ internal class OtherMessageViewHolder(
 				actionsAdapter.setItems(message.Actions)
 				rvCardButtons.adapter = actionsAdapter
 				rvCardButtons.visibility = View.VISIBLE
+			} else if (message.Payload == ChatPayloadType.PRODUCT
+				&& message.Product != null
+				&& message.ProductOfferState == ProductOfferState.PENDING
+			) {
+				renderProductButtons(message)
 			}
 
 			binding.root.setOnLongClickListener {
 				itemClickListener.onMessageLongClick(message, otherText)
 				true
 			}
+			otherText.setOnLongClickListener {
+				itemClickListener.onMessageLongClick(message, otherText)
+				true
+			}
 		}
+
+	private fun renderProductButtons(message: ChatMessage) = with(binding) {
+		val product = message.Product ?: return
+		llProductButtons.removeAllViews()
+
+		val screenWidth = root.resources.displayMetrics.widthPixels
+		llProductButtons.layoutParams = llProductButtons.layoutParams.apply {
+			width = (screenWidth * 0.7f).toInt()
+		}
+
+		val acceptText = if (product.PeriodicPaymentPrice == 0L) {
+			IQChannelsLanguage.iqChannelsLanguage.productAcceptFree
+		} else {
+			IQChannelsLanguage.iqChannelsLanguage.productAcceptPrice
+				.replace("{{price}}", product.PeriodicPaymentPrice.toString())
+				.replace("{{period}}", productPeriodName(product.PeriodicPaymentType))
+		}
+		val declineText = IQChannelsLanguage.iqChannelsLanguage.productDecline
+
+		llProductButtons.addView(
+			createProductButton(acceptText) {
+				(bindingAdapter as? ChatMessagesAdapter)?.onProductClicked(
+					bindingAdapterPosition,
+					true
+				)
+			}
+		)
+		llProductButtons.addView(
+			createProductButton(declineText) {
+				(bindingAdapter as? ChatMessagesAdapter)?.onProductClicked(
+					bindingAdapterPosition,
+					false
+				)
+			}
+		)
+		llProductButtons.visibility = View.VISIBLE
+	}
+
+	private fun productPeriodName(periodicPaymentType: String?): String {
+		return when (periodicPaymentType) {
+			"year" -> "год"
+			"month" -> "месяц"
+			"day" -> "день"
+			else -> ""
+		}
+	}
+
+	private fun createProductButton(text: String, onClick: () -> Unit): Button {
+		val button = Button(binding.root.context)
+		button.layoutParams = LinearLayout.LayoutParams(
+			LinearLayout.LayoutParams.MATCH_PARENT,
+			LinearLayout.LayoutParams.WRAP_CONTENT
+		).apply {
+			setMargins(0, UiUtils.toPx(5), 0, 0)
+		}
+		button.minHeight = 0
+		button.minimumHeight = 0
+		button.setPadding(0, UiUtils.toPx(8), 0, UiUtils.toPx(8))
+		button.setBackgroundStyle(
+			IQStyles.iqChannelsStyles?.singleChoiceBtnStyles?.backgroundButton,
+			IQStyles.iqChannelsStyles?.singleChoiceBtnStyles?.borderButton,
+			R.color.color_single_choice_btn,
+			R.color.color_single_choice_btn_border,
+			1,
+			4f
+		)
+		button.setTextColor(
+			ContextCompat.getColor(binding.root.context, R.color.light_text_color)
+		)
+		button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+		button.applyIQStyles(IQStyles.iqChannelsStyles?.singleChoiceBtnStyles?.textButton)
+		button.isAllCaps = false
+		button.elevation = 0f
+		button.stateListAnimator = null
+		button.text = text
+		button.setOnClickListener { onClick() }
+		return button
+	}
+
+	private fun syncReplyAndTextWidths(parentWidth: Int) = with(binding) {
+		val widthSpec = View.MeasureSpec.makeMeasureSpec(
+			parentWidth.takeIf { it > 0 } ?: Resources.getSystem().displayMetrics.widthPixels,
+			View.MeasureSpec.EXACTLY
+		)
+		root.measure(widthSpec, View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+
+		val targetWidth = maxOf(otherReply.measuredWidth, clTexts.measuredWidth)
+
+		(otherReply.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
+			params.width = targetWidth
+			otherReply.layoutParams = params
+		}
+
+		(clTexts.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
+			params.width = targetWidth
+			clTexts.layoutParams = params
+		}
+	}
 
 	private fun onRateButtonTouch(view: View, event: MotionEvent): Boolean {
 		if (event.action != MotionEvent.ACTION_DOWN) {
@@ -520,10 +631,22 @@ internal class OtherMessageViewHolder(
 		)
 	}
 
-	override fun onRatingPollFinished(value: Int?) {
-		if (value != null) {
-			(bindingAdapter as? ChatMessagesAdapter)?.onRatePollClicked(bindingAdapterPosition, value)
+	override fun onRatingPollFinished(rating: Rating, value: Int?): Boolean {
+		val position = bindingAdapterPosition
+		if (position == RecyclerView.NO_POSITION) {
+			return false
 		}
+
+		val adapter = bindingAdapter as? ChatMessagesAdapter
+		val message = adapter?.messageForPosition(position)
+		if (message?.Rating !== rating) {
+			return false
+		}
+
+		if (value != null) {
+			adapter?.onRatePollClicked(position, value)
+		}
+		return true
 	}
 
 	override fun onRatingRenderQuestion() {
@@ -608,11 +731,6 @@ internal class OtherMessageViewHolder(
 
 				rating.ratingRated.visibility = View.VISIBLE
 				rating.ratingRated.text = text
-				rating.ratingRated.applyIQStyles(IQStyles.iqChannelsStyles?.chat?.systemText)
-			}
-			RatingState.IGNORED -> {
-				rating.ratingRated.visibility = View.VISIBLE
-				rating.ratingRated.text = IQChannelsLanguage.iqChannelsLanguage.ratingStateIgnored
 				rating.ratingRated.applyIQStyles(IQStyles.iqChannelsStyles?.chat?.systemText)
 			}
 			RatingState.PENDING -> {
@@ -773,6 +891,7 @@ internal class OtherMessageViewHolder(
 		}
 	}
 
+	@Suppress("UNUSED_PARAMETER")
 	private fun showApprovedState(
 		message: ChatMessage,
 		file: UploadedFile,
@@ -781,14 +900,10 @@ internal class OtherMessageViewHolder(
 	) {
 		binding.apply {
 			MultiFilesView.clear(otherFileTexts)
-			tvOtherFileName.visibility = View.VISIBLE
-			tvOtherFileSize.visibility = View.VISIBLE
 			val text = message.Text
 			if (!text.isNullOrEmpty()) {
 				clTexts.visibility = View.VISIBLE
 				otherText.visibility = View.VISIBLE
-
-				val text = message.Text.orEmpty()
 
 				val htmlText = text.replace("\n", "<br>")
 
@@ -831,6 +946,7 @@ internal class OtherMessageViewHolder(
 				val phonePattern = Pattern.compile("7\\d{10}")
 				Linkify.addLinks(spannable, phonePattern, "tel:")
 
+				ru.iqchannels.sdk.analytics.replaceUrlSpansWithTracking(spannable, message)
 				otherText.text = spannable
 				otherText.movementMethod = LinkMovementMethod.getInstance()
 				otherText.linksClickable = true
@@ -839,12 +955,29 @@ internal class OtherMessageViewHolder(
 			}
 
 
-			val imageUrl = file.ImagePreviewUrl
+			val imageUrl = file.imageUrl ?: file.ImagePreviewUrl
 			if (imageUrl != null) {
 				val size = Utils.computeImageSizeFromFile(file, rootViewDimens, false)
 				otherImageFrame.visibility = View.VISIBLE
 
+				tvOtherFileName.visibility = View.GONE
+				tvOtherFileSize.visibility = View.GONE
+				ivFile.visibility = View.GONE
+
 				val withText = !text.isNullOrEmpty()
+				if (withText) {
+					clTexts.setPadding(
+						clTexts.paddingLeft,
+						0,
+						clTexts.paddingRight,
+						clTexts.paddingBottom
+					)
+
+					(otherText.layoutParams as? ConstraintLayout.LayoutParams)?.let { params ->
+						params.width = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
+						otherText.layoutParams = params
+					}
+				}
 
 				otherImageFrame.layoutParams.width = size[0]
 				otherImageFrame.layoutParams.height = size[1]
@@ -877,7 +1010,7 @@ internal class OtherMessageViewHolder(
 					layoutParams.setMargins(0, 0, UiUtils.toPx(40), 0)
 					clTexts.layoutParams = layoutParams
 				}
-				val showImgFlags = message.Text == null || message?.Text == ""
+				val showImgFlags = message.Text == null || message.Text == ""
 				if (showImgFlags) {
 					otherImgDate.text = message.Date?.let { timeFormat.format(it) } ?: ""
 					otherImgDate.visibility = if (message.Date != null) View.VISIBLE else View.GONE
@@ -891,8 +1024,20 @@ internal class OtherMessageViewHolder(
 			} else {
 				otherImageFrame.visibility = View.GONE
 				clTexts.visibility = View.VISIBLE
+				clTexts.setPadding(
+					clTexts.paddingLeft,
+					UiUtils.toPx(8),
+					clTexts.paddingRight,
+					clTexts.paddingBottom
+				)
+
+				(otherFileTexts.layoutParams as? ConstraintLayout.LayoutParams)?.let { params ->
+					params.width = ConstraintLayout.LayoutParams.WRAP_CONTENT
+					otherFileTexts.layoutParams = params
+				}
 
 				tvOtherFileName.visibility = View.VISIBLE
+				tvOtherFileSize.visibility = View.VISIBLE
 				ivFile.visibility = View.VISIBLE
 				tvOtherFileName.text = file.Name
 				if (file.Size > 0) {
@@ -921,6 +1066,7 @@ internal class OtherMessageViewHolder(
 		}
 	}
 
+	@Suppress("UNUSED_PARAMETER")
 	private fun ItemOtherMessageBinding.showFileStateMsg(
 		message: String,
 		@ColorRes colorRes: Int,
@@ -928,6 +1074,12 @@ internal class OtherMessageViewHolder(
 	) {
 		otherImageFrame.visibility = View.GONE
 		clTexts.visibility = View.VISIBLE
+		clTexts.setPadding(
+			clTexts.paddingLeft,
+			UiUtils.toPx(8),
+			clTexts.paddingRight,
+			clTexts.paddingBottom
+		)
 		otherText.visibility = View.VISIBLE
 		otherText.setTextColor(
 			ContextCompat.getColor(root.context, colorRes)

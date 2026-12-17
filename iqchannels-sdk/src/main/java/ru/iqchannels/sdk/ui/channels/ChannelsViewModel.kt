@@ -10,11 +10,15 @@ import kotlinx.coroutines.launch
 import ru.iqchannels.sdk.app.AdvancedUnread
 import ru.iqchannels.sdk.app.AdvancedUnreadListener
 import ru.iqchannels.sdk.app.Cancellable
+import ru.iqchannels.sdk.analytics.AnalyticsEvent
+import ru.iqchannels.sdk.analytics.AnalyticsEventType
 import ru.iqchannels.sdk.app.IQChannels
 import ru.iqchannels.sdk.app.IQChannelsConfig
 import ru.iqchannels.sdk.app.UIOptions
 import ru.iqchannels.sdk.app.IQChannelsConfigRepository
+import ru.iqchannels.sdk.app.IQChannelsListener
 import ru.iqchannels.sdk.domain.models.Channel
+import ru.iqchannels.sdk.schema.ClientAuth
 
 class ChannelsViewModel : ViewModel() {
 
@@ -28,12 +32,16 @@ class ChannelsViewModel : ViewModel() {
 	val events = _events.asSharedFlow()
 
 	private var advancedUnreadCancellable: Cancellable? = null
+	private var channelsListenerCancellable: Cancellable? = null
+	private var pendingChannelEnter: Channel? = null
+	private var pendingScreenView = false
 
 	init {
 		viewModelScope.launch {
 			IQChannelsConfigRepository.channels.collect { list ->
 				if (list != null) {
 					_channels.value = list
+					onAnalyticsStateMaybeChanged()
 				}
 			}
 		}
@@ -49,11 +57,35 @@ class ChannelsViewModel : ViewModel() {
 				override fun advancedUnreadException(e: Exception) {}
 			}
 		)
+
+		channelsListenerCancellable = IQChannels.addListener(object : IQChannelsListener {
+			override fun authenticating() {}
+
+			override fun authComplete(auth: ClientAuth) {
+				val channel = pendingChannelEnter
+				if (channel != null) {
+					pendingChannelEnter = null
+					IQChannels.analytics.trackChannelEnterOnce(
+						AnalyticsEvent.channelEnterPayload(
+							name = channel.name,
+							chatType = channel.chatType,
+							channelId = auth.Client?.ChannelId,
+							unreadInChannel = AnalyticsEvent.unreadInChannel(channel, advancedUnread.value)
+						)
+					)
+				}
+				onAnalyticsStateMaybeChanged()
+			}
+
+			override fun authFailed(e: Exception, attempt: Int) {}
+		})
 	}
 
 	override fun onCleared() {
 		advancedUnreadCancellable?.cancel()
 		advancedUnreadCancellable = null
+		channelsListenerCancellable?.cancel()
+		channelsListenerCancellable = null
 		super.onCleared()
 	}
 
@@ -67,6 +99,12 @@ class ChannelsViewModel : ViewModel() {
 		openChat(channel)
 	}
 
+	fun onFragmentResume() {
+		if (!trackScreenViewIfNeeded()) {
+			pendingScreenView = true
+		}
+	}
+
 	private fun openChat(channel: Channel, clearStack: Boolean = false) = viewModelScope.launch {
 		IQChannels.configureClient(
 			IQChannelsConfig(
@@ -74,12 +112,38 @@ class ChannelsViewModel : ViewModel() {
 				channels =  IQChannelsConfigRepository.config?.channels,
 				chatToOpen = channel.id,
 				disableSSLValidation = IQChannelsConfigRepository.config?.disableSSLValidation ?: false,
+								disableScreenshots = IQChannelsConfigRepository.config?.disableScreenshots ?: false,
 				uiOptions = IQChannelsConfigRepository.config?.uiOptions ?: UIOptions()
 			)
 		)
 		IQChannels.chatType = channel.chatType
 		IQChannelsConfigRepository.credentials?.let { IQChannels.login(it) }
+		pendingChannelEnter = channel
 		_events.emit(Navigate2Chat(channel, clearStack))
+	}
+
+	private fun onAnalyticsStateMaybeChanged() {
+		if (pendingScreenView && trackScreenViewIfNeeded()) {
+			pendingScreenView = false
+		}
+	}
+
+	private fun trackScreenViewIfNeeded(): Boolean {
+		val channels = _channels.value
+		if (channels.isEmpty()) {
+			return false
+		}
+		if (!IQChannels.analytics.allows(AnalyticsEventType.SCREEN_VIEW)) {
+			return false
+		}
+		IQChannels.analytics.track(
+			AnalyticsEventType.SCREEN_VIEW,
+			AnalyticsEvent.screenViewPayload(
+				channelCount = channels.size,
+				unreadTotal = AnalyticsEvent.unreadTotal(channels, advancedUnread.value)
+			)
+		)
+		return true
 	}
 
 	sealed class Event

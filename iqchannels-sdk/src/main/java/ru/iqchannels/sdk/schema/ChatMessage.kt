@@ -10,6 +10,7 @@ class ChatMessage {
 	var Id: Long = 0
 	var UID: String? = null
 	var ChatId: Long = 0
+	var MailingMessageId: Long? = null
 	var SessionId: Long = 0
 	var LocalId: Long = 0
 	var EventId: Long? = null
@@ -34,6 +35,8 @@ class ChatMessage {
 	var DisableFreeText: Boolean? = null
 	var SingleChoices: List<SingleChoice>? = null
 	var Actions: List<Action>? = null
+	var Product: Product? = null
+	var ProductOfferState: String? = null
 
 	// Flags
 	var Received = false
@@ -50,6 +53,7 @@ class ChatMessage {
 	// Local
 	var Sending = false
 	var System = false
+	var Cancelled = false
 	var Client: Client? = null
 	var User: User? = null
 	var File: UploadedFile? = null
@@ -59,6 +63,9 @@ class ChatMessage {
 	var TransferToChatType: ru.iqchannels.sdk.domain.models.ChatType? = null
 	var Date: Date? = null
 	var NewMsgHeader: Boolean = false
+
+	val isMailingOffer: Boolean
+		get() = MailingMessageId != null
 
 	override fun toString(): String {
 		return Gson().toJson(this)
